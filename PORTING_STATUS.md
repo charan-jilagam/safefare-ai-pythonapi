@@ -17,7 +17,7 @@
 | Users, roles, permission catalog, role-menu grid, menus admin, platform tenants | user/*, role/*, menu/*, platform/* | ✅ done, tested (SQLite stand-in) |
 | Trips CRUD/summary/route + trip builder + trip poller | trip/* | ✅ done, tested |
 | Drivers + assignments, vehicles, maintenance reminders | driver/*, vehicle/*, maintenance/* | ✅ done, tested (SQLite stand-in) |
-| Dispatch, driver app, workforce | dispatch/*, driverapp/*, workforce/* | ⏳ |
+| Dispatch (CRUD, conflict checks, verification, swaps), workforce (leave, shifts, checklists, availability), driver app, GPS auto start/complete + `dispatch-gps` poller (`FLEET_DISPATCH_GPS_ENABLED=true`, off by default like Java) | dispatch/*, driverapp/*, workforce/* | ✅ done, tested (SQLite stand-in). Driver-app `safety-events`, `safety-score`, `notifications/poll` ship with the safety module |
 | Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
 | Geofences (vendor /path/*) + events + summary | geofence/* | ✅ done, tested (voice broadcasts: VOICE mode needs custom_voices rows; voice module not ported yet) |
 | Alarm rules | alarmrule/* | ✅ done, tested |

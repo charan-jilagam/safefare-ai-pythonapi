@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     polling_trip_interval: str = Field("2m", alias="FLEET_POLLING_TRIP_INTERVAL")
     polling_trip_lookback: str = Field("24h", alias="FLEET_POLLING_TRIP_LOOKBACK")
 
+    dispatch_gps_enabled: bool = Field(False, alias="FLEET_DISPATCH_GPS_ENABLED")
+    dispatch_gps_interval: str = Field("60s", alias="FLEET_DISPATCH_GPS_INTERVAL")
+
     # --- alert fan-out ---
     alarm_alerts_enabled: bool = Field(True, alias="FLEET_ALARM_ALERTS_ENABLED")
     alarm_alerts_roles: str = Field("ADMIN,FLEET OWNER", alias="FLEET_ALARM_ALERTS_ROLES")

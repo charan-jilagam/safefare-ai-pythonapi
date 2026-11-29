@@ -134,6 +134,15 @@ def poll_exports() -> None:
                 log.warning("Video export %s poll failed for tenant %s: %s", jid, tenant_id, e)
 
 
+def poll_dispatch_gps() -> None:
+    """Auto start / complete dispatches from GPS (DispatchGpsScheduler). Needs no vendor account: reads stored positions."""
+    from ..modules import dispatch_gps
+    request_id_var.set("dispatch-gps")
+    n = dispatch_gps.run_once(times_now())
+    if n:
+        log.info("Dispatch GPS run: %s change(s)", n)
+
+
 class Pollers:
     """One daemon thread per job so a slow job never delays another (Spring used a 5-thread scheduler)."""
 
@@ -158,6 +167,8 @@ class Pollers:
                 ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms),
                 ("trips", s.td("polling_trip_interval").total_seconds(), poll_trips),
                 ("exports", s.td("polling_export_interval").total_seconds(), poll_exports)]
+        if s.dispatch_gps_enabled:
+            jobs.append(("dispatch-gps", s.td("dispatch_gps_interval").total_seconds(), poll_dispatch_gps))
         for name, interval, fn in jobs:
             t = threading.Thread(target=self._loop, args=(name, interval, fn), name=f"poll-{name}", daemon=True)
             t.start()

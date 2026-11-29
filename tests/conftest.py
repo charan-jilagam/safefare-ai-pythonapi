@@ -55,7 +55,26 @@ CREATE TABLE dbo.drivers (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGE
   email TEXT, gender TEXT DEFAULT 'U', address TEXT, date_of_birth DATE, emergency_contact_name TEXT,
   emergency_contact_phone TEXT, hired_on DATE, remark TEXT, status TEXT DEFAULT 'ACTIVE', created_at TIMESTAMP,
   updated_at TIMESTAMP, deleted_at TIMESTAMP);
-CREATE TABLE dbo.dispatches (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, driver_id INTEGER, status TEXT);
+CREATE TABLE dbo.dispatches (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, driver_id INTEGER,
+  title TEXT, origin TEXT, destination TEXT, route_notes TEXT, instructions TEXT, reporting_time TIMESTAMP,
+  scheduled_start TIMESTAMP, scheduled_end TIMESTAMP, status TEXT, decline_reason TEXT, cancel_reason TEXT,
+  responded_at TIMESTAMP, started_at TIMESTAMP, completed_at TIMESTAMP, created_by INTEGER, created_at TIMESTAMP,
+  updated_at TIMESTAMP, origin_lat REAL, origin_lon REAL, origin_radius_m INTEGER, destination_lat REAL,
+  destination_lon REAL, destination_radius_m INTEGER, driver_started_at TIMESTAMP, system_started_at TIMESTAMP,
+  driver_completed_at TIMESTAMP, system_completed_at TIMESTAMP, start_method TEXT, completion_method TEXT,
+  gps_status TEXT, gps_checked_at TIMESTAMP);
+CREATE TABLE dbo.dispatch_swap_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, dispatch_id INTEGER,
+  from_driver_id INTEGER, to_driver_id INTEGER, reason TEXT, status TEXT, requested_by INTEGER, decided_by INTEGER,
+  decided_at TIMESTAMP, decision_note TEXT, created_at TIMESTAMP);
+CREATE TABLE dbo.driver_leave_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, driver_id INTEGER,
+  leave_type TEXT, start_date DATE, end_date DATE, reason TEXT, status TEXT, requested_by INTEGER, decided_by INTEGER,
+  decided_at TIMESTAMP, decision_note TEXT, created_at TIMESTAMP, updated_at TIMESTAMP);
+CREATE TABLE dbo.driver_shifts (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, driver_id INTEGER, device_id INTEGER,
+  started_at TIMESTAMP, ended_at TIMESTAMP, start_lat REAL, start_lon REAL, end_lat REAL, end_lon REAL,
+  start_odometer_km NUMERIC, end_odometer_km NUMERIC, note TEXT);
+CREATE TABLE dbo.driver_checklists (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, driver_id INTEGER, device_id INTEGER,
+  dispatch_id INTEGER, shift_id INTEGER, items TEXT, all_passed INTEGER, failed_count INTEGER, note TEXT,
+  submitted_at TIMESTAMP);
 CREATE TABLE dbo.device_driver_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
   driver_id INTEGER, assigned_from TIMESTAMP, assigned_to TIMESTAMP, source TEXT, created_at TIMESTAMP);
 CREATE TABLE dbo.alarm_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, alarm_id INTEGER, alarm_time TIMESTAMP,
