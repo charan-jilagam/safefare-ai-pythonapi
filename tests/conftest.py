@@ -51,7 +51,11 @@ CREATE TABLE dbo.alarm_media (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id IN
   size_bytes INTEGER, duration_ms INTEGER, checksum_sha256 TEXT, status TEXT, attempts INTEGER DEFAULT 0, last_error TEXT,
   next_attempt_at TIMESTAMP, stored_at TIMESTAMP, created_at TIMESTAMP, updated_at TIMESTAMP);
 CREATE TABLE dbo.drivers (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, user_id INTEGER, name TEXT,
-  licence_no TEXT, phone TEXT, status TEXT DEFAULT 'ACTIVE', deleted_at TIMESTAMP);
+  licence_no TEXT, licence_class TEXT, licence_issued_on DATE, licence_expires_on DATE, ic_card_no TEXT, phone TEXT,
+  email TEXT, gender TEXT DEFAULT 'U', address TEXT, date_of_birth DATE, emergency_contact_name TEXT,
+  emergency_contact_phone TEXT, hired_on DATE, remark TEXT, status TEXT DEFAULT 'ACTIVE', created_at TIMESTAMP,
+  updated_at TIMESTAMP, deleted_at TIMESTAMP);
+CREATE TABLE dbo.dispatches (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, driver_id INTEGER, status TEXT);
 CREATE TABLE dbo.device_driver_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
   driver_id INTEGER, assigned_from TIMESTAMP, assigned_to TIMESTAMP, source TEXT, created_at TIMESTAMP);
 CREATE TABLE dbo.alarm_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, alarm_id INTEGER, alarm_time TIMESTAMP,
@@ -105,7 +109,13 @@ CREATE TABLE dbo.vendor_users (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id I
   weight INTEGER, is_key_owner INTEGER DEFAULT 0, synced_at TIMESTAMP, created_at TIMESTAMP, deleted_at TIMESTAMP);
 CREATE TABLE dbo.device_renewals (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, requested_by INTEGER,
   years INTEGER, terminal_nos TEXT, coins_consumed REAL, success_count INTEGER, created_at TIMESTAMP);
-CREATE TABLE dbo.vehicles (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, passenger_capacity INTEGER);
+CREATE TABLE dbo.maintenance_reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
+  reminder_type TEXT, due_date DATE, due_mileage_km REAL, status TEXT DEFAULT 'OPEN', notified_at TIMESTAMP,
+  completed_at TIMESTAMP, created_at TIMESTAMP);
+CREATE TABLE dbo.vehicles (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vehicle_number TEXT, vehicle_type TEXT,
+  make TEXT, model TEXT, year_of_manufacture INTEGER, chassis_number TEXT, engine_number TEXT, color TEXT,
+  status TEXT DEFAULT 'ACTIVE', remarks TEXT, passenger_capacity INTEGER, created_at TIMESTAMP, updated_at TIMESTAMP,
+  deleted_at TIMESTAMP);
 CREATE TABLE dbo.device_latest_state (device_id INTEGER PRIMARY KEY, tenant_id INTEGER, device_time TIMESTAMP, received_at TIMESTAMP,
   lat REAL, lon REAL, speed_kmh REAL, direction_deg INTEGER, altitude_m REAL, mileage_km REAL, status_code INTEGER,
   acc_on INTEGER, position_mode INTEGER, battery_pct INTEGER, gsm_signal INTEGER, network_type INTEGER, sensors TEXT,

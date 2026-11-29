@@ -16,6 +16,7 @@
 | Reference data + static status catalog | reference/* | ✅ done, tested |
 | Users, roles, permission catalog, role-menu grid, menus admin, platform tenants | user/*, role/*, menu/*, platform/* | ✅ done, tested (SQLite stand-in) |
 | Trips CRUD/summary/route + trip builder + trip poller | trip/* | ✅ done, tested |
+| Drivers + assignments, vehicles, maintenance reminders | driver/*, vehicle/*, maintenance/* | ✅ done, tested (SQLite stand-in) |
 | Dispatch, driver app, workforce | dispatch/*, driverapp/*, workforce/* | ⏳ |
 | Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
 | Geofences (vendor /path/*) + events + summary | geofence/* | ✅ done, tested (voice broadcasts: VOICE mode needs custom_voices rows; voice module not ported yet) |
