@@ -70,7 +70,9 @@ CREATE TABLE dbo.geofence_points (geofence_id INTEGER, seq INTEGER, lon REAL, la
 CREATE TABLE dbo.geofence_bindings (geofence_id INTEGER, target_type TEXT, target_id INTEGER);
 CREATE TABLE dbo.geofence_events (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, geofence_id INTEGER, device_id INTEGER,
   event_type TEXT, event_time TIMESTAMP, lat REAL, lon REAL, speed_kmh REAL, duration_sec INTEGER);
-CREATE TABLE dbo.custom_voices (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vendor_voice_id INTEGER, name TEXT);
+CREATE TABLE dbo.custom_voices (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vendor_voice_id INTEGER, name TEXT,
+  file_size_mb REAL, vendor_path TEXT, ftp_base_url TEXT, vendor_user_id INTEGER, import_type INTEGER,
+  vendor_created_at TIMESTAMP, source TEXT, synced_at TIMESTAMP, deleted_at TIMESTAMP);
 CREATE TABLE dbo.alarm_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, name TEXT, handling_mode TEXT,
   process_mode TEXT, auto_outcome TEXT, popup_enabled INTEGER, notify_enabled INTEGER, sound_enabled INTEGER, group_id INTEGER,
   priority INTEGER, enabled INTEGER, created_at TIMESTAMP, updated_at TIMESTAMP);
@@ -112,6 +114,19 @@ CREATE TABLE dbo.device_renewals (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_i
 CREATE TABLE dbo.maintenance_reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
   reminder_type TEXT, due_date DATE, due_mileage_km REAL, status TEXT DEFAULT 'OPEN', notified_at TIMESTAMP,
   completed_at TIMESTAMP, created_at TIMESTAMP);
+CREATE TABLE dbo.commands (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, requested_by INTEGER, command_type TEXT,
+  vendor_endpoint TEXT, payload TEXT, target_count INTEGER, status TEXT, created_at TIMESTAMP, completed_at TIMESTAMP);
+CREATE TABLE dbo.command_targets (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, command_id INTEGER, device_id INTEGER,
+  terminal_no TEXT, vendor_command_no TEXT, status TEXT, fail_reason TEXT, result TEXT, vendor_cmd_type INTEGER,
+  vendor_result TEXT, poll_attempts INTEGER DEFAULT 0, sent_at TIMESTAMP, finished_at TIMESTAMP);
+CREATE TABLE dbo.device_passthrough_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
+  vendor_message_id TEXT, message_type INTEGER, content TEXT, vendor_created_at TIMESTAMP, vendor_updated_at TIMESTAMP,
+  synced_at TIMESTAMP);
+CREATE TABLE dbo.device_video_files (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, channel INTEGER,
+  begin_time TIMESTAMP, end_time TIMESTAMP, data_type INTEGER, stream_type INTEGER, file_size_mb REAL, synced_at TIMESTAMP);
+CREATE TABLE dbo.video_export_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, requested_by INTEGER,
+  channel INTEGER, start_time TIMESTAMP, end_time TIMESTAMP, data_type INTEGER, stream_type INTEGER, vendor_uuid TEXT,
+  status TEXT, vendor_status INTEGER, vendor_url TEXT, error TEXT, created_at TIMESTAMP, ready_at TIMESTAMP, checked_at TIMESTAMP);
 CREATE TABLE dbo.vehicles (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vehicle_number TEXT, vehicle_type TEXT,
   make TEXT, model TEXT, year_of_manufacture INTEGER, chassis_number TEXT, engine_number TEXT, color TEXT,
   status TEXT DEFAULT 'ACTIVE', remarks TEXT, passenger_capacity INTEGER, created_at TIMESTAMP, updated_at TIMESTAMP,

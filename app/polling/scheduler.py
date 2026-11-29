@@ -8,10 +8,12 @@ import threading
 
 from .. import db
 from ..common.audit import request_id_var
+from ..common.times import now as times_now, to_db as times_db
 from ..config import get_settings
 from ..vendor import credentials
 
 log = logging.getLogger(__name__)
+MAX_EXPORTS_PER_RUN = 50
 
 
 def tenants_with_vendor() -> list[int]:
@@ -109,6 +111,29 @@ def poll_trips() -> None:
                 log.warning("Trip poll failed for device %s of tenant %s: %s", d["id"], tenant_id, e)
 
 
+def poll_exports() -> None:
+    """Same check as GET /video/exports/{id}: READY (with url), FAILED, or still UPLOADING."""
+    from ..modules import video
+    request_id_var.set("poll-exports")
+    cfg = get_settings()
+    after = times_now() - cfg.td("polling_export_max_age")
+    for tenant_id in tenants_with_vendor():
+        try:
+            with db.read_only() as c:
+                ids = [r["id"] for r in db.rows(
+                    c, "SELECT id FROM dbo.video_export_jobs WHERE tenant_id = :t AND status IN ('REQUESTED', 'UPLOADING') "
+                       "AND vendor_uuid IS NOT NULL AND created_at >= :a ORDER BY created_at, id", t=tenant_id,
+                    a=times_db(after))][:MAX_EXPORTS_PER_RUN]
+        except Exception as e:
+            log.warning("Video export poll failed for tenant %s: %s", tenant_id, e)
+            continue
+        for jid in ids:
+            try:
+                video.export_status(tenant_id, jid)
+            except Exception as e:
+                log.warning("Video export %s poll failed for tenant %s: %s", jid, tenant_id, e)
+
+
 class Pollers:
     """One daemon thread per job so a slow job never delays another (Spring used a 5-thread scheduler)."""
 
@@ -131,7 +156,8 @@ class Pollers:
         s = get_settings()
         jobs = [("realtime", s.td("polling_realtime_interval").total_seconds(), poll_realtime),
                 ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms),
-                ("trips", s.td("polling_trip_interval").total_seconds(), poll_trips)]
+                ("trips", s.td("polling_trip_interval").total_seconds(), poll_trips),
+                ("exports", s.td("polling_export_interval").total_seconds(), poll_exports)]
         for name, interval, fn in jobs:
             t = threading.Thread(target=self._loop, args=(name, interval, fn), name=f"poll-{name}", daemon=True)
             t.start()

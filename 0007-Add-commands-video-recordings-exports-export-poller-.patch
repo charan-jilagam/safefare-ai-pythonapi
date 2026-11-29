@@ -1,0 +1,1208 @@
+From 67f479902ae437e9cb1d0ba359513ac6f6acd69b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 01:25:36 +0530
+Subject: [PATCH] Add commands, video recordings/exports (+export poller),
+ custom voices
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018vXEMcKhD5t6J2xfTSqdBE
+---
+ PORTING_STATUS.md        |   5 +-
+ app/main.py              |   4 +-
+ app/modules/commands.py  | 391 +++++++++++++++++++++++++++++++++++++++
+ app/modules/video.py     | 285 ++++++++++++++++++++++++++++
+ app/modules/voices.py    | 159 ++++++++++++++++
+ app/polling/scheduler.py |  28 ++-
+ tests/conftest.py        |  17 +-
+ tests/test_commands.py   |  69 +++++++
+ tests/test_video.py      |  68 +++++++
+ tests/test_voices.py     |  45 +++++
+ 10 files changed, 1066 insertions(+), 5 deletions(-)
+ create mode 100644 app/modules/commands.py
+ create mode 100644 app/modules/video.py
+ create mode 100644 app/modules/voices.py
+ create mode 100644 tests/test_commands.py
+ create mode 100644 tests/test_video.py
+ create mode 100644 tests/test_voices.py
+
+diff --git a/PORTING_STATUS.md b/PORTING_STATUS.md
+index de32b2e..ecfa547 100644
+--- a/PORTING_STATUS.md
++++ b/PORTING_STATUS.md
+@@ -24,7 +24,10 @@
+ | Reports (+ Excel/PDF export), dashboard, safety, mobile | report/* (3887 lines), dashboard/*, safety/*, mobile/* | ⏳ |
+ | Notifications + push tokens | notification/* | ✅ done, tested |
+ | Audit log API | audit/AuditController | ✅ done, tested |
+-| Commands, video, voice, assistant, search | command/*, video/*, voice/*, … | ⏳ |
++| Commands (29 types, send, result refresh, 8.1 properties, 8.30 pass-through) | command/* | ✅ done, tested |
++| Video: recordings, calendar, export jobs (+ export poller), SDK token, embed | video/*, VendorPoller.pollExports | ✅ done, tested |
++| Custom voices (list, upload WAV, fence voices) | voice/* | ✅ done, tested (geofence VOICE mode now has its voice rows) |
++| Assistant, search | assistant/*, search/* | ⏳ |
+ 
+ Porting recipe for each remaining module (keeps behaviour identical):
+ 1. `modules/<name>.py` with an `APIRouter(prefix="/api/v1/...")`; endpoints are plain `def` (run in the thread pool).
+diff --git a/app/main.py b/app/main.py
+index 9b51ac4..5e415ec 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,10 +14,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
+ from .common import audit, envelope
+ from .common.errors import ApiException, ErrorCode
+ from .config import get_settings
+-from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, drivers, vehicles, maintenance, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
++from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, drivers, vehicles, maintenance, commands, video, voices, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
+ 
+ log = logging.getLogger("safefare")
+-ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, drivers.router, vehicles.router, maintenance.router, platform.router, audit_logs.router]
++ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, drivers.router, vehicles.router, maintenance.router, commands.router, video.router, voices.router, platform.router, audit_logs.router]
+ 
+ 
+ def _details(code: ErrorCode, field_errors=None) -> dict:
+diff --git a/app/modules/commands.py b/app/modules/commands.py
+new file mode 100644
+index 0000000..96424a1
+--- /dev/null
++++ b/app/modules/commands.py
+@@ -0,0 +1,391 @@
++"""Vendor instructions (/api/v1/commands): validation per type, send, result refresh, 8.1 properties, 8.30 pass-through."""
++from __future__ import annotations
++
++import datetime as dt
++import json
++import re
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field
++
++from .. import db
++from ..common import audit, envelope, paging, times
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import in_clause
++from ..config import get_settings
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from ..vendor import first
++from ..vendor.api import bsj
++from ..vendor.client import get_client
++from ..vendor.errors import require_write_success
++from ..vendor.first import Local
++from ..vendor.status import VendorResult
++from ..vendor.times import VendorTimes
++
++router = APIRouter(prefix="/api/v1", tags=["commands"])
++MAX_TARGETS = 1000
++RESULT_TIMEOUT = dt.timedelta(minutes=30)
++OPEN = ("QUEUED", "SENT")
++
++
++class CT:
++    def __init__(self, section, path, post=False, critical=False, single=False, required=(), optional=(), formats=None):
++        self.section, self.path, self.post, self.critical, self.single = section, path, post, critical, single
++        self.required, self.optional = list(required), list(optional)
++        self.formats = {k: re.compile(v) for k, v in (formats or {}).items()}
++
++    def definition(self, name: str) -> dict:
++        return {"type": name, "section": self.section, "vendorPath": self.path, "method": "POST" if self.post else "GET",
++                "critical": self.critical, "singleDevice": self.single, "required": self.required,
++                "optional": self.optional, "formats": {k: v.pattern for k, v in self.formats.items()}}
++
++
++TYPES: dict[str, CT] = {
++    "PROPERTIES_QUERY": CT("8.1", "/command/propertiesQuery", single=True),
++    "WAKE_UP": CT("8.3", "/command/wakenDevice"),
++    "TEXT_MESSAGE": CT("8.5", "/command/textDownload", required=["text"], formats={"text": r"^.{1,200}$"}),
++    "ADAS_PARAMS": CT("8.6", "/command/adasParamSet", post=True, required=["adasParam"]),
++    "DMS_PARAMS": CT("8.7", "/command/dmsParamSet", post=True, required=["dmsParam"]),
++    "MILEAGE_RESET": CT("8.8", "/command/vehicleOdometerReadSet", critical=True, required=["text"],
++                        formats={"text": r"^\d{1,9}(\.\d{1,3})?$"}),
++    "OIL_ELECTRIC": CT("8.9", "/command/oilElectricSet", critical=True, required=["oilSetType"],
++                       formats={"oilSetType": r"^[123]$"}),
++    "OVERSPEED": CT("8.10", "/command/travelParamSet", required=["text"], formats={"text": r"^\d{1,3},\d{1,5}$"}),
++    "REPORT_INTERVAL": CT("8.11", "/command/backParamSet", required=["text"], formats={"text": r"^\d{1,6},\d{1,6}$"}),
++    "INSTANT_PHOTO": CT("8.12", "/command/instantShot", required=["text"], formats={"text": r"^([0-9]|1[0-6]),[1-8]$"}),
++    "TIMED_PHOTO": CT("8.13", "/command/timingPhotoSet", post=True, required=["timingPhoto"]),
++    "CUSTOM_VOICE": CT("8.14", "/command/customVoiceDownLoad", post=True, required=["voiceParam"]),
++    "BSD_PARAMS": CT("8.15", "/command/bsdParamSet", required=["text"], formats={"text": r"^([1-9]|10),([1-9]|10)$"}),
++    "TIMEZONE": CT("8.16", "/command/timezoneSet", required=["text"], formats={"text": r"^-?\d{1,2}:\d{2}$"}),
++    "WORK_MODE": CT("8.17", "/command/workModeCodeSet", required=["workType"],
++                    optional=["timeInterval", "clockTime", "smartModeParam"],
++                    formats={"workType": r"^([1-9]|1[0-2])$", "clockTime": r"^\d{2}:\d{2}:\d{2}$"}),
++    "OUTPUT_CONTROL": CT("8.18", "/command/outputControlSet", post=True, critical=True, required=["outputControlSet"],
++                         optional=["oilSetType"]),
++    "BLUETOOTH": CT("8.19", "/command/bluetoothSet", post=True, required=["bluetoothSet"]),
++    "FUEL_CALIBRATION": CT("8.20", "/command/fuelSet", post=True, required=["scales"]),
++    "TEMPERATURE_THRESHOLD": CT("8.21", "/command/temperatureSet", post=True, required=["temperatureParam"], optional=["name"]),
++    "LOAD_CALIBRATION": CT("8.22", "/command/loadSet", post=True, required=["loadInfoList"]),
++    "AIN_CALIBRATION": CT("8.23", "/command/ainSet", post=True, required=["sensorReq"]),
++    "LISTEN_IN": CT("8.24", "/command/phoneMonitor", critical=True, required=["text"], formats={"text": r"^\+?[0-9]{3,20}$"}),
++    "LOCATION_INTERVAL": CT("8.25", "/command/locationIntervalSet", required=["timeInterval"],
++                            formats={"timeInterval": r"^\d{1,6}$"}),
++    "LOCATION_NOW": CT("8.26", "/command/locationInfoGet"),
++    "SOS_CALL": CT("8.27", "/command/requestCallSos"),
++    "REMOTE_OPERATE": CT("8.28", "/command/remoteOperateTerminal", post=True, critical=True, required=["operateTerminal"]),
++    "PASSTHROUGH": CT("8.29", "/command/passThroughSet", critical=True, required=["passThroughType", "content"],
++                      formats={"passThroughType": r"^\d{1,5}$", "content": r"^[0-9A-Fa-f]{2,2000}$"}),
++}
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def validate(ct: CT, name: str, params: dict | None) -> dict:
++    p = params or {}
++    for key in p:
++        if key not in ct.required and key not in ct.optional:
++            raise ApiException(ErrorCode.INVALID_VALUE, f"Unsupported parameter for {name}: {key}")
++    for key in ct.required:
++        v = p.get(key)
++        if v is None or (isinstance(v, str) and not v.strip()):
++            raise ApiException(ErrorCode.INVALID_VALUE, f"params.{key} is required for {name}")
++    clean: dict = {}
++    for key, v in p.items():
++        if v is None:
++            continue
++        scalar = isinstance(v, (str, int, float, bool))
++        if not ct.post and not scalar:
++            raise ApiException(ErrorCode.INVALID_VALUE, f"params.{key} must be a single value")
++        fmt = ct.formats.get(key)
++        if fmt and (not scalar or not fmt.match(str(v).lower() if isinstance(v, bool) else str(v))):
++            raise ApiException(ErrorCode.INVALID_VALUE, f"params.{key} must match {fmt.pattern}")
++        clean[key] = v
++    return clean
++
++
++def _text(v):
++    return None if v is None or str(v).strip() == "" else str(v)
++
++
++def outcomes(name: str, devices: list[dict], data) -> dict[str, dict]:
++    """terminalNo -> {accepted, commandNo, failReason} from the vendor's send answer."""
++    res: dict[str, dict] = {}
++    if not data:
++        return {d["terminal_no"]: {"accepted": True, "commandNo": None, "failReason": None} for d in devices}
++    if name == "PROPERTIES_QUERY" or (isinstance(data, dict) and "commandNo" in data and "successList" not in data):
++        no = _text(data.get("commandNo")) if isinstance(data, dict) else None
++        return {d["terminal_no"]: {"accepted": True, "commandNo": no, "failReason": None} for d in devices}
++    for n in (data.get("successList") or []) if isinstance(data, dict) else []:
++        term = n if isinstance(n, str) else _text(n.get("terminalNo"))
++        if term:
++            res[term] = {"accepted": True, "commandNo": None if isinstance(n, str) else _text(n.get("commandNo")),
++                         "failReason": None}
++    for n in (data.get("failList") or []) if isinstance(data, dict) else []:
++        term = n if isinstance(n, str) else _text(n.get("terminalNo"))
++        if term:
++            res[term] = {"accepted": False, "commandNo": None,
++                         "failReason": _text(n.get("failMsg")) if isinstance(n, dict) else "Rejected by the vendor"}
++    for d in devices:
++        res.setdefault(d["terminal_no"], {"accepted": False, "commandNo": None, "failReason": "Not reported by the vendor"})
++    return res
++
++
++def _parse(v):
++    if v is None:
++        return None
++    try:
++        return json.loads(v)
++    except ValueError:
++        return v
++
++
++def _targets(conn, tenant_id: int, cid: int) -> list[dict]:
++    return db.rows(conn, "SELECT id, command_id, device_id, terminal_no, vendor_command_no, status, fail_reason, result, "
++                         "vendor_cmd_type, vendor_result, poll_attempts, sent_at, finished_at FROM dbo.command_targets "
++                         "WHERE (:t = 0 OR tenant_id = :t) AND command_id = :c ORDER BY id", t=tenant_id, c=cid)
++
++
++def _command(conn, tenant_id: int, cid: int) -> dict:
++    r = db.one(conn, "SELECT id, tenant_id, requested_by, command_type, vendor_endpoint, payload, target_count, status, "
++                     "created_at, completed_at FROM dbo.commands WHERE (:t = 0 OR tenant_id = :t) AND id = :i", t=tenant_id, i=cid)
++    if not r:
++        raise ApiException.not_found("Command")
++    return r
++
++
++def _dto(c: dict, targets: list[dict]) -> dict:
++    ct = TYPES.get(c["command_type"])
++    return {"id": c["id"], "type": c["command_type"], "section": ct.section if ct else None, "status": c["status"],
++            "targetCount": c["target_count"], "requestedBy": c["requested_by"], "params": _parse(c["payload"]),
++            "createdAt": _f(c["created_at"]), "completedAt": _f(c["completed_at"]),
++            "targets": [{"id": t["id"], "deviceId": t["device_id"], "terminalNo": t["terminal_no"], "status": t["status"],
++                         "vendorCommandNo": t["vendor_command_no"], "failReason": t["fail_reason"],
++                         "vendorResult": t["vendor_result"], "vendorCmdType": t["vendor_cmd_type"],
++                         "result": _parse(t["result"]), "sentAt": _f(t["sent_at"]), "finishedAt": _f(t["finished_at"])}
++                        for t in targets]}
++
++
++def _load(conn, tenant_id, cid) -> dict:
++    return _dto(_command(conn, tenant_id, cid), _targets(conn, tenant_id, cid))
++
++
++class CommandRequest(BaseModel):
++    type: str
++    deviceIds: list[int] = Field(min_length=1)
++    params: dict | None = None
++    confirm: bool = False
++
++
++@router.get("/commands/types")
++def types(me: AuthPrincipal = Depends(require("command.send"))):
++    return envelope.listing([ct.definition(n) for n, ct in TYPES.items()])
++
++
++@router.post("/commands")
++def send(body: CommandRequest, me: AuthPrincipal = Depends(require("command.send"))):
++    t = me.require_tenant()
++    ct = TYPES.get(body.type)
++    if ct is None:
++        raise ApiException(ErrorCode.VALIDATION_FAILED, f"Unknown command type: {body.type}")
++    if ct.critical:
++        if not me.has("command.critical"):
++            raise ApiException(ErrorCode.FORBIDDEN, "This instruction requires the command.critical permission")
++        if not body.confirm:
++            raise ApiException(ErrorCode.CONFIRMATION_REQUIRED)
++    params = validate(ct, body.type, body.params)
++    ids = list(dict.fromkeys(body.deviceIds))
++    limit = 1 if ct.single else MAX_TARGETS
++    if len(ids) > limit:
++        raise ApiException(ErrorCode.INVALID_VALUE, f"At most {limit} devices per request")
++    with db.read_only() as c:
++        frag, p = in_clause("d", ids)
++        devices = db.rows(c, f"SELECT id, tenant_id, name, terminal_no, vendor_vehicle_id FROM dbo.devices "
++                             f"WHERE tenant_id = :t AND deleted_at IS NULL AND id IN ({frag})", t=t, **p)
++    if len(devices) != len(ids):
++        raise ApiException.not_found("Device")
++    if any(d["vendor_vehicle_id"] is None for d in devices):
++        raise ApiException(ErrorCode.OPERATION_NOT_ALLOWED,
++                           "Some devices are not linked to the vendor (not synced); no instruction was sent")
++    cl = get_client()
++    if body.type == "PROPERTIES_QUERY":
++        result = cl.get(t, ct.path, {"vehicleId": devices[0]["vendor_vehicle_id"]})
++    else:
++        terminals = ",".join(d["terminal_no"] for d in devices)
++        if ct.post:
++            result = cl.post(t, ct.path, {**params, "terminalNo": terminals})
++        else:
++            result = cl.get(t, ct.path, {**params, "terminalNo": terminals})
++    data = require_write_success(result)
++    out = outcomes(body.type, devices, data)
++    with db.transaction() as c:
++        now = times.to_db(times.now())
++        accepted = sum(1 for o in out.values() if o["accepted"])
++        status = "FAILED" if accepted == 0 else "PARTIAL" if accepted < len(devices) else "SENT"
++        cid = db.insert_returning_id(c, "commands", {
++            "tenant_id": t, "requested_by": me.user_id, "command_type": body.type, "vendor_endpoint": ct.path,
++            "payload": json.dumps(params), "target_count": len(devices), "status": status,
++            "completed_at": now if accepted == 0 else None, "created_at": now})
++        for d in devices:
++            o = out[d["terminal_no"]]
++            db.execute(c, "INSERT INTO dbo.command_targets (tenant_id, command_id, device_id, terminal_no, vendor_command_no, "
++                          "status, fail_reason, sent_at, finished_at, poll_attempts) VALUES (:t, :c, :d, :tn, :no, :st, :fr, "
++                          ":sent, :fin, 0)", t=t, c=cid, d=d["id"], tn=d["terminal_no"], no=o["commandNo"],
++                       st="SENT" if o["accepted"] else "FAILED", fr=(o["failReason"] or None) and o["failReason"][:200],
++                       sent=now, fin=None if o["accepted"] else now)
++        audit.record(c, t, me.user_id, "COMMAND_SEND", "COMMAND", cid, None,
++                     {"type": body.type, "deviceIds": body.deviceIds, "params": params})
++        return envelope.created(_load(c, t, cid))
++
++
++@router.get("/commands")
++def list_commands(type: str | None = None, deviceId: int | None = None, pageNumber: int = Query(1, ge=1),
++                  pageSize: int = Query(20, ge=1, le=100), me: AuthPrincipal = Depends(require("command.send"))):
++    if type is not None and type not in TYPES:
++        raise ApiException(ErrorCode.VALIDATION_FAILED, f"Unknown command type: {type}")
++    where = (" WHERE (:t = 0 OR tenant_id = :t) AND (:ty IS NULL OR command_type = :ty) AND (:d IS NULL OR id IN "
++             "(SELECT command_id FROM dbo.command_targets WHERE (:t = 0 OR tenant_id = :t) AND device_id = :d))")
++    p = {"t": me.tenant_id, "ty": type, "d": deviceId}
++    with db.read_only() as c:
++        total = int(db.scalar(c, "SELECT COUNT(*) FROM dbo.commands" + where, **p) or 0)
++        rows = db.rows(c, "SELECT id, tenant_id, requested_by, command_type, vendor_endpoint, payload, target_count, status, "
++                          "created_at, completed_at FROM dbo.commands" + where + " "
++                       + db.page_clause(c.dialect.name, "created_at DESC, id DESC", paging.offset(pageNumber, pageSize),
++                                        pageSize), **p)
++    return envelope.page([_dto(r, []) for r in rows], total)
++
++
++def _apply_results(conn, tenant_id: int, command: dict, open_targets: list[dict], results: list[dict]):
++    by_no = {r.get("commandNo"): r for r in results if r.get("commandNo")}
++    now = times.now()
++    for t in open_targets:
++        r = by_no.get(t["vendor_command_no"])
++        if r is None:
++            sent = times.as_utc(t["sent_at"])
++            if sent is not None and sent + RESULT_TIMEOUT < now:
++                db.execute(conn, "UPDATE dbo.command_targets SET status = 'TIMEOUT', fail_reason = COALESCE(:fr, fail_reason), "
++                                 "finished_at = :n, poll_attempts = poll_attempts + 1 WHERE id = :i",
++                           fr="No result from the vendor", n=times.to_db(now), i=t["id"])
++            continue
++        vr = (r.get("result") or "").strip().upper() or None
++        status = "SUCCESS" if vr == "SUCCESS" else "FAILED" if vr == "FAIL" else "SENT"
++        resp = r.get("resultResponse")
++        db.execute(conn, "UPDATE dbo.command_targets SET status = :st, vendor_result = :vr, "
++                         "vendor_cmd_type = COALESCE(:ct, vendor_cmd_type), result = COALESCE(:res, result), "
++                         "fail_reason = COALESCE(:fr, fail_reason), finished_at = :fin, poll_attempts = poll_attempts + 1 "
++                         "WHERE id = :i", st=status, vr=vr[:20] if vr else None, ct=r.get("cmdType"),
++                   res=None if resp is None else json.dumps(resp), fr=(r.get("failResult") or None) and str(r["failResult"])[:200],
++                   fin=None if status == "SENT" else times.to_db(now), i=t["id"])
++        if command["command_type"] == "PROPERTIES_QUERY" and status == "SUCCESS" and isinstance(resp, dict):
++            db.execute(conn, "UPDATE dbo.devices SET iccid = COALESCE(:ic, iccid), terminal_model = COALESCE(:m, terminal_model), "
++                             "hardware_version = COALESCE(:h, hardware_version), firmware_version = COALESCE(:f, firmware_version), "
++                             "terminal_properties = :j, properties_synced_at = :n WHERE tenant_id = :t AND id = :d",
++                       ic=(_text(resp.get("iccid")) or "")[:30] or None, m=(_text(resp.get("terminalModel")) or "")[:60] or None,
++                       h=(_text(resp.get("hardwareVersion")) or "")[:60] or None,
++                       f=(_text(resp.get("firmwareVersion")) or "")[:200] or None, j=json.dumps(resp),
++                       n=times.to_db(now), t=tenant_id, d=t["device_id"])
++    allt = _targets(conn, tenant_id, command["id"])
++    any_open = any(t["status"] in OPEN for t in allt)
++    ok = sum(1 for t in allt if t["status"] == "SUCCESS")
++    status = (("PARTIAL" if any(t["status"] == "FAILED" for t in allt) else "SENT") if any_open
++              else "SUCCESS" if ok == len(allt) else "FAILED" if ok == 0 else "PARTIAL")
++    db.execute(conn, "UPDATE dbo.commands SET status = :s, completed_at = :c WHERE id = :i", s=status,
++               c=None if any_open else times.to_db(now), i=command["id"])
++
++
++@router.get("/commands/{cid}")
++def get_command(cid: int, refresh: bool = True, me: AuthPrincipal = Depends(require("command.send"))):
++    with db.read_only() as c:
++        command = _command(c, me.tenant_id, cid)
++        tid = command["tenant_id"]
++        open_t = [t for t in _targets(c, tid, cid) if t["status"] in OPEN and t["vendor_command_no"]]
++    if not refresh or not open_t:
++        with db.read_only() as c:
++            return envelope.sourced(_load(c, tid, cid), None, first.DataSourceInfo.local(None, None))
++    if len(open_t) == 1:
++        one = bsj.command_result(tid, open_t[0]["vendor_command_no"])
++        result = (VendorResult.success([one.data] if one.data else []) if one.is_success else one)
++    else:
++        result = bsj.batch_command_result(tid, [t["vendor_command_no"] for t in open_t])
++
++    def persist(lst):
++        with db.transaction() as c:
++            _apply_results(c, tid, command, open_t, lst)
++            return _load(c, tid, cid)
++
++    def local():
++        with db.read_only() as c:
++            return Local(_load(c, tid, cid), False, None)
++
++    def map_only(lst):
++        with db.read_only() as c:
++            return _load(c, tid, cid)
++    s = first.read(result, lambda lst: False, persist, map_only, local)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++@router.get("/devices/{dev}/passthrough-data")
++def passthrough(dev: int, type: int, frm: dt.datetime = Query(..., alias="from"), to: dt.datetime = Query(...),
++                me: AuthPrincipal = Depends(require("device.read"))):
++    frm, to = times.as_utc(frm), times.as_utc(to)
++    if not frm < to:
++        raise ApiException(ErrorCode.INVALID_VALUE, "from must be before to")
++    with db.read_only() as c:
++        d = db.one(c, "SELECT id, tenant_id, terminal_no, vendor_vehicle_id FROM dbo.devices WHERE (:t = 0 OR tenant_id = :t) "
++                      "AND id = :i AND deleted_at IS NULL", t=me.tenant_id, i=dev)
++    if not d:
++        raise ApiException.not_found("Device")
++    t = d["tenant_id"]
++    vt = VendorTimes(get_settings().vendor_time_zone)
++    query = {"terminalNo": d["terminal_no"], "passThroughType": type, "startTime": vt.format(frm), "endTime": vt.format(to)}
++    result = (VendorResult.not_linked() if d["vendor_vehicle_id"] is None
++              else get_client().get(t, "/command/queryPassThroughData", query))
++
++    def digits(v):
++        s = None if v is None else str(v).strip()
++        return int(s) if s and s.isdigit() and len(s) <= 9 else None
++
++    def dto(r):
++        return {"id": r.get("id"), "deviceId": dev, "vendorMessageId": r.get("vendorMessageId"),
++                "messageType": r.get("messageType"), "content": r.get("content"),
++                "createdAt": _f(r.get("createdAt")), "updatedAt": _f(r.get("updatedAt"))}
++
++    def stored():
++        with db.read_only() as c:
++            return [dto({"id": r["id"], "vendorMessageId": r["vendor_message_id"], "messageType": r["message_type"],
++                         "content": r["content"], "createdAt": r["vendor_created_at"], "updatedAt": r["vendor_updated_at"]})
++                    for r in db.rows(c, "SELECT id, vendor_message_id, message_type, content, vendor_created_at, vendor_updated_at "
++                                        "FROM dbo.device_passthrough_messages WHERE (:t = 0 OR tenant_id = :t) AND device_id = :d "
++                                        "AND message_type = :ty AND vendor_created_at >= :f AND vendor_created_at < :to "
++                                        "ORDER BY vendor_created_at, id", t=t, d=dev, ty=type, f=times.to_db(frm),
++                                        to=times.to_db(to))]
++
++    def vendor_dto(m):
++        return {"id": m.get("id"), "vendorMessageId": m.get("id"), "messageType": digits(m.get("messageType")),
++                "content": m.get("content"), "createdAt": vt.parse(m.get("createTime")),
++                "updatedAt": vt.parse(m.get("updateTime"))}
++
++    def persist(lst):
++        with db.transaction() as c:
++            for m in lst:
++                if m.get("id") and len(str(m["id"])) <= 40:
++                    v = vendor_dto(m)
++                    db.execute(c, "DELETE FROM dbo.device_passthrough_messages WHERE tenant_id = :t AND device_id = :d "
++                                  "AND vendor_message_id = :m", t=t, d=dev, m=str(m["id"]))
++                    db.execute(c, "INSERT INTO dbo.device_passthrough_messages (tenant_id, device_id, vendor_message_id, "
++                                  "message_type, content, vendor_created_at, vendor_updated_at, synced_at) VALUES "
++                                  "(:t, :d, :m, :ty, :co, :ca, :ua, :n)", t=t, d=dev, m=str(m["id"]), ty=v["messageType"],
++                               co=v["content"], ca=times.to_db(v["createdAt"]), ua=times.to_db(v["updatedAt"]),
++                               n=times.to_db(times.now()))
++        return stored()
++
++    def map_only(lst):
++        return [dto({**vendor_dto(m), "id": None, "vendorMessageId": m.get("id")}) for m in lst]
++
++    def local():
++        rows = stored()
++        return Local(rows, not rows, None)
++    s = first.read(result, lambda lst: len(lst) == 0, persist, map_only, local)
++    return envelope.sourced(s.data, s.total, s.info)
+diff --git a/app/modules/video.py b/app/modules/video.py
+new file mode 100644
+index 0000000..1767099
+--- /dev/null
++++ b/app/modules/video.py
+@@ -0,0 +1,285 @@
++"""Video: recordings (4.1), calendar (4.6), export jobs (4.4/4.5), web-SDK token and embed info."""
++from __future__ import annotations
++
++import datetime as dt
++import re
++from decimal import Decimal
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field
++
++from .. import db
++from ..common import audit, envelope, paging, times
++from ..common.errors import ApiException, ErrorCode
++from ..config import get_settings
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from ..vendor import credentials, errors, first
++from ..vendor.api import bsj
++from ..vendor.errors import require_write_success
++from ..vendor.first import DataSourceInfo, Local, Sourced
++from ..vendor.status import VendorResult
++from ..vendor.times import VendorTimes
++
++router = APIRouter(prefix="/api/v1", tags=["video"])
++TOKEN_TTL = dt.timedelta(seconds=300)
++EXPORT_COLUMNS = ("SELECT id, tenant_id, device_id, requested_by, channel, start_time, end_time, data_type, stream_type, vendor_uuid, "
++                  "status, vendor_status, vendor_url, error, created_at, ready_at, checked_at FROM dbo.video_export_jobs")
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _vt() -> VendorTimes:
++    return VendorTimes(get_settings().vendor_time_zone)
++
++
++def _device(conn, tenant_id: int, dev: int) -> dict:
++    d = db.one(conn, "SELECT id, tenant_id, name, terminal_no, vendor_vehicle_id, camera_count FROM dbo.devices "
++                     "WHERE (:t = 0 OR tenant_id = :t) AND id = :i AND deleted_at IS NULL", t=tenant_id, i=dev)
++    if not d:
++        raise ApiException.not_found("Device")
++    return d
++
++
++def _check_range(frm, to):
++    s = get_settings()
++    if not frm < to:
++        raise ApiException(ErrorCode.INVALID_VALUE, "from must be before to")
++    if frm + dt.timedelta(days=s.vendor_max_track_range_days) < to:
++        raise ApiException(ErrorCode.INVALID_VALUE, f"The time range may not exceed {s.vendor_max_track_range_days} days")
++
++
++def _rec_dto(r: dict) -> dict:
++    return {"id": r.get("id"), "deviceId": r["deviceId"], "channel": r["channel"], "beginTime": _f(r["begin"]),
++            "endTime": _f(r["end"]), "dataType": r["dataType"], "streamType": r["streamType"], "fileSizeMb": r["size"]}
++
++
++def _vendor_rec(vt: VendorTimes, dev: int, f: dict) -> dict | None:
++    b, e = vt.parse(f.get("begintime")), vt.parse(f.get("endtime"))
++    if f.get("channel") is None or b is None or e is None or e < b:
++        return None
++    size = f.get("fireSize", f.get("fileSzie", f.get("fileSize")))
++    return {"id": None, "deviceId": dev, "channel": int(f["channel"]), "begin": b, "end": e,
++            "dataType": int(f.get("datatype") or 0), "streamType": int(f.get("codetype") or 1),
++            "size": None if size is None else Decimal(str(size))}
++
++
++def _stored_files(conn, tenant_id, dev, channel, frm, to) -> list[dict]:
++    return [{"id": r["id"], "deviceId": r["device_id"], "channel": r["channel"], "begin": r["begin_time"],
++             "end": r["end_time"], "dataType": r["data_type"], "streamType": r["stream_type"],
++             "size": None if r["file_size_mb"] is None else Decimal(str(r["file_size_mb"]))}
++            for r in db.rows(conn, "SELECT id, device_id, channel, begin_time, end_time, data_type, stream_type, file_size_mb "
++                                   "FROM dbo.device_video_files WHERE (:t = 0 OR tenant_id = :t) AND device_id = :d "
++                                   "AND (:ch IS NULL OR channel = :ch) AND begin_time < :to AND end_time > :f "
++                                   "ORDER BY begin_time, channel", t=tenant_id, d=dev, ch=channel,
++                                   f=times.to_db(frm), to=times.to_db(to))]
++
++
++@router.get("/devices/{dev}/recordings")
++def recordings(dev: int, frm: dt.datetime = Query(..., alias="from"), to: dt.datetime = Query(...),
++               channel: int | None = Query(None, ge=1, le=16), me: AuthPrincipal = Depends(require("video.playback"))):
++    frm, to = times.as_utc(frm), times.as_utc(to)
++    _check_range(frm, to)
++    with db.read_only() as c:
++        d = _device(c, me.tenant_id, dev)
++    t, vt = d["tenant_id"], _vt()
++    result = (VendorResult.not_linked() if d["vendor_vehicle_id"] is None else bsj.record_query(t, {
++        "startTime": vt.format(frm), "endTime": vt.format(to), "queryType": 1, "queryParam": d["terminal_no"],
++        "channelNo": channel or 0}))
++
++    def persist(data):
++        out = []
++        with db.transaction() as c:
++            for f in data.get("listFile") or []:
++                r = _vendor_rec(vt, dev, f)
++                if not r:
++                    continue
++                if db.one(c, "SELECT id FROM dbo.device_video_files WHERE device_id = :d AND channel = :ch AND begin_time = :b "
++                             "AND end_time = :e AND data_type = :dt AND stream_type = :st", d=dev, ch=r["channel"],
++                          b=times.to_db(r["begin"]), e=times.to_db(r["end"]), dt=r["dataType"], st=r["streamType"]):
++                    db.execute(c, "UPDATE dbo.device_video_files SET file_size_mb = COALESCE(:s, file_size_mb), synced_at = :n "
++                                  "WHERE device_id = :d AND channel = :ch AND begin_time = :b AND end_time = :e "
++                                  "AND data_type = :dt AND stream_type = :st", s=r["size"], n=times.to_db(times.now()), d=dev,
++                               ch=r["channel"], b=times.to_db(r["begin"]), e=times.to_db(r["end"]), dt=r["dataType"],
++                               st=r["streamType"])
++                else:
++                    db.execute(c, "INSERT INTO dbo.device_video_files (tenant_id, device_id, channel, begin_time, end_time, "
++                                  "data_type, stream_type, file_size_mb, synced_at) VALUES (:t, :d, :ch, :b, :e, :dt, :st, :s, :n)",
++                               t=t, d=dev, ch=r["channel"], b=times.to_db(r["begin"]), e=times.to_db(r["end"]),
++                               dt=r["dataType"], st=r["streamType"], s=r["size"], n=times.to_db(times.now()))
++                out.append(_rec_dto(r))
++        return out
++
++    def local():
++        with db.read_only() as c:
++            rows = [_rec_dto(r) for r in _stored_files(c, t, dev, channel, frm, to)]
++        return Local(rows, not rows, None)
++    def map_only(r):
++        return [_rec_dto(x) for x in (_vendor_rec(vt, dev, f) for f in r["listFile"]) if x]
++    s = first.read(result, lambda r: not r.get("listFile"), persist, map_only, local)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++def days_of(value) -> list[int]:
++    days = set()
++    for part in (str(value).split(",") if value else []):
++        p = part.strip()
++        if re.fullmatch(r"\d{1,2}", p) and 1 <= int(p) <= 31:
++            days.add(int(p))
++    return sorted(days)
++
++
++@router.get("/devices/{dev}/recording-calendar")
++def calendar(dev: int, month: str = Query(..., pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
++             me: AuthPrincipal = Depends(require("video.playback"))):
++    with db.read_only() as c:
++        d = _device(c, me.tenant_id, dev)
++    t = d["tenant_id"]
++    result = (VendorResult.not_linked() if d["vendor_vehicle_id"] is None
++              else bsj.monthly_calendar(t, d["terminal_no"], month))
++    if result.is_success:
++        days = days_of(result.data)
++        return envelope.sourced(days, None, DataSourceInfo.vendor_empty() if not days else DataSourceInfo.vendor(False))
++    if not result.status.fallback_allowed:
++        raise errors.for_read(result)
++    vt = _vt()
++    y, m = int(month[:4]), int(month[5:])
++    start = dt.datetime(y, m, 1, tzinfo=vt.zone)
++    end = dt.datetime(y + (m == 12), 1 if m == 12 else m + 1, 1, tzinfo=vt.zone)
++    with db.read_only() as c:
++        files = _stored_files(c, t, dev, None, times.as_utc(start), times.as_utc(end))
++    days = sorted({times.as_utc(f["begin"]).astimezone(vt.zone).day for f in files})
++    return envelope.sourced(days, None, DataSourceInfo.local(result.status.fallback_reason, None))
++
++
++# ---- exports ------------------------------------------------------------------------------------------------
++def _export_dto(r: dict) -> dict:
++    return {"id": r["id"], "deviceId": r["device_id"], "channel": r["channel"], "startTime": _f(r["start_time"]),
++            "endTime": _f(r["end_time"]), "dataType": r["data_type"], "streamType": r["stream_type"],
++            "status": r["status"], "vendorStatus": r["vendor_status"], "url": r["vendor_url"], "error": r["error"],
++            "createdAt": _f(r["created_at"]), "readyAt": _f(r["ready_at"]), "checkedAt": _f(r["checked_at"])}
++
++
++class ExportRequest(BaseModel):
++    deviceId: int
++    channel: int = Field(ge=1, le=16)
++    from_: dt.datetime = Field(alias="from")
++    to: dt.datetime
++    dataType: int | None = Field(None, ge=0, le=2)
++    streamType: int | None = Field(None, ge=1, le=2)
++
++    model_config = {"populate_by_name": True}
++
++
++def _update_export(conn, tenant_id, jid, status, vendor_status, url, error):
++    now = times.to_db(times.now())
++    db.execute(conn, "UPDATE dbo.video_export_jobs SET status = :s, vendor_status = :vs, "
++                     "vendor_url = COALESCE(:u, vendor_url), error = :e, checked_at = :n, "
++                     "ready_at = CASE WHEN :s = 'READY' AND ready_at IS NULL THEN :n ELSE ready_at END "
++                     "WHERE (:t = 0 OR tenant_id = :t) AND id = :i", s=status, vs=vendor_status,
++               u=None if url is None or len(url) > 1000 else url, e=error, n=now, t=tenant_id, i=jid)
++
++
++def export_status(tenant_id: int, jid: int) -> Sourced:
++    """Shared by GET /video/exports/{id} and the export poller."""
++    with db.read_only() as c:
++        job = db.one(c, EXPORT_COLUMNS + " WHERE (:t = 0 OR tenant_id = :t) AND id = :i", t=tenant_id, i=jid)
++    if not job:
++        raise ApiException.not_found("Video export")
++    tid = job["tenant_id"]
++    if job["vendor_uuid"] is None or job["status"] not in ("UPLOADING", "REQUESTED"):
++        return Sourced(_export_dto(job), None, DataSourceInfo.local(None, job["checked_at"]))
++    result = bsj.upload_result(tid, job["vendor_uuid"])
++
++    def persist(r):
++        st = r.get("status")
++        with db.transaction() as c:
++            if st == 0:
++                _update_export(c, tid, jid, "READY", 0, r.get("url"), None)
++            elif st == 1:
++                _update_export(c, tid, jid, "FAILED", 1, None, "Upload failed")
++            elif st == 3:
++                _update_export(c, tid, jid, "FAILED", 3, None, "No upload record found")
++            else:
++                _update_export(c, tid, jid, "UPLOADING", st, None, None)
++            return _export_dto(db.one(c, EXPORT_COLUMNS + " WHERE id = :i", i=jid))
++    return first.read(result, lambda r: r.get("status") is None, persist, lambda r: _export_dto(job),
++                      lambda: Local(_export_dto(job), False, job["checked_at"]))
++
++
++@router.post("/video/exports")
++def request_export(body: ExportRequest, me: AuthPrincipal = Depends(require("video.playback"))):
++    t = me.require_tenant()
++    frm, to = times.as_utc(body.from_), times.as_utc(body.to)
++    _check_range(frm, to)
++    with db.read_only() as c:
++        d = _device(c, t, body.deviceId)
++    if d["vendor_vehicle_id"] is None:
++        raise errors.for_write(VendorResult.not_linked())
++    vt = _vt()
++    data_type, stream = body.dataType or 0, body.streamType or 1
++    ticket = require_write_success(bsj.ftp_upload(t, {
++        "startTime": vt.format(frm), "endTime": vt.format(to), "queryType": 1, "queryParam": d["terminal_no"],
++        "channel": body.channel, "datatype": data_type, "codetype": stream}))
++    uuid = (ticket or {}).get("uuid") if isinstance(ticket, dict) else None
++    if not uuid or not str(uuid).strip() or len(str(uuid)) > 64:
++        raise ApiException(ErrorCode.VENDOR_RESPONSE_INVALID)
++    with db.transaction() as c:
++        jid = db.insert_returning_id(c, "video_export_jobs", {
++            "tenant_id": t, "device_id": d["id"], "requested_by": me.user_id, "channel": body.channel,
++            "start_time": times.to_db(frm), "end_time": times.to_db(to), "data_type": data_type, "stream_type": stream,
++            "vendor_uuid": str(uuid), "status": "UPLOADING", "created_at": times.to_db(times.now())})
++        audit.record(c, t, me.user_id, "VIDEO_EXPORT_REQUEST", "VIDEO_EXPORT", jid, None,
++                     {"deviceId": d["id"], "channel": body.channel})
++        return envelope.created(_export_dto(db.one(c, EXPORT_COLUMNS + " WHERE id = :i", i=jid)))
++
++
++@router.get("/video/exports")
++def exports(deviceId: int | None = None, pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++            me: AuthPrincipal = Depends(require("video.playback"))):
++    where = " WHERE (:t = 0 OR tenant_id = :t) AND (:d IS NULL OR device_id = :d)"
++    with db.read_only() as c:
++        total = int(db.scalar(c, "SELECT COUNT(*) FROM dbo.video_export_jobs" + where, t=me.tenant_id, d=deviceId) or 0)
++        rows = db.rows(c, EXPORT_COLUMNS + where + " " + db.page_clause(
++            c.dialect.name, "created_at DESC, id DESC", paging.offset(pageNumber, pageSize), pageSize),
++            t=me.tenant_id, d=deviceId)
++    return envelope.page([_export_dto(r) for r in rows], total)
++
++
++@router.get("/video/exports/{jid}")
++def export(jid: int, me: AuthPrincipal = Depends(require("video.playback"))):
++    s = export_status(me.tenant_id, jid)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++# ---- SDK token / embed -------------------------------------------------------------------------------------------
++def _sdk_token(tenant_id: int) -> dict:
++    t = require_write_success(bsj.av_sdk_token(tenant_id))
++    if not isinstance(t, dict) or not t.get("tempTk"):
++        raise ApiException(ErrorCode.VENDOR_RESPONSE_INVALID)
++    created = _vt().parse(t.get("createTime"))
++    base = created or times.now()
++    return {"token": t["tempTk"], "createdAt": _f(created), "expiresAt": _f(base + TOKEN_TTL)}
++
++
++@router.get("/video/sdk-token")
++def sdk_token(me: AuthPrincipal = Depends(require("video.live", "video.playback"))):
++    return envelope.ok(_sdk_token(me.require_tenant()))
++
++
++@router.get("/video/embed")
++def embed(deviceId: int | None = None, me: AuthPrincipal = Depends(require("video.live", "video.playback"))):
++    t = me.require_tenant()
++    d = None
++    if deviceId is not None:
++        with db.read_only() as c:
++            d = _device(c, t, deviceId)
++    cred = credentials.resolve(t)
++    if cred is None:
++        raise ApiException(ErrorCode.VENDOR_NOT_CONFIGURED)
++    host = re.sub(r"/api$", "", re.sub(r"/+$", "", cred.base_url))
++    return envelope.ok({"demoUrl": host + "/#/videoapi/demo", "docUrl": host + "/#/videoapi/demo/doc",
++                        "token": _sdk_token(t), "deviceId": d and d["id"], "terminalNo": d and d["terminal_no"],
++                        "cameraCount": d and d["camera_count"]})
+diff --git a/app/modules/voices.py b/app/modules/voices.py
+new file mode 100644
+index 0000000..ca896a6
+--- /dev/null
++++ b/app/modules/voices.py
+@@ -0,0 +1,159 @@
++"""Custom voices (/api/v1/voices): vendor audio library (9.1/9.2) and the geofence voice list."""
++from __future__ import annotations
++
++from decimal import ROUND_HALF_UP, Decimal
++
++from fastapi import APIRouter, Depends, File, Form, UploadFile
++
++from .. import db
++from ..common import audit, envelope, times
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import in_clause
++from ..config import get_settings
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from ..vendor import first
++from ..vendor.api import bsj
++from ..vendor.client import get_client
++from ..vendor.errors import require_write_success
++from ..vendor.first import Local
++from ..vendor.times import VendorTimes
++from . import vendor_users
++
++router = APIRouter(prefix="/api/v1/voices", tags=["voices"])
++MAX_BYTES = 10 * 1024 * 1024
++COLUMNS = ("SELECT id, vendor_voice_id, name, file_size_mb, vendor_path, ftp_base_url, vendor_user_id, import_type, "
++           "vendor_created_at, synced_at FROM dbo.custom_voices")
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _size(mb):
++    if mb is None or mb < 0 or mb >= 1_000_000:
++        return None
++    return float(Decimal(str(mb)).quantize(Decimal("0.01"), ROUND_HALF_UP))
++
++
++def url(base, path):
++    if base is None or path is None:
++        return None
++    if base.endswith("/") and path.startswith("/"):
++        return base + path[1:]
++    if not base.endswith("/") and not path.startswith("/"):
++        return base + "/" + path
++    return base + path
++
++
++def _dto(r: dict) -> dict:
++    return {"id": r["id"], "vendorVoiceId": r["vendor_voice_id"], "name": r["name"],
++            "fileSizeMb": None if r["file_size_mb"] is None else float(r["file_size_mb"]), "path": r["vendor_path"],
++            "url": url(r["ftp_base_url"], r["vendor_path"]), "vendorUserId": r["vendor_user_id"],
++            "importType": r["import_type"], "createdAt": _f(r["vendor_created_at"]), "syncedAt": _f(r["synced_at"])}
++
++
++def _trunc(s, n):
++    return None if s is None else str(s)[:n]
++
++
++def _upsert(conn, t: int, v: dict, vendor_user_id, vt: VendorTimes):
++    now = times.to_db(times.now())
++    p = dict(t=t, vid=v["id"], name=_trunc(v.get("name"), 120), size=_size(v.get("fileSize")),
++             path=_trunc(v.get("path"), 500), ftp=_trunc(v.get("ftpPath"), 300),
++             uid=v.get("userId") if v.get("userId") is not None else vendor_user_id, it=v.get("importType"),
++             ca=times.to_db(vt.parse(v.get("createTime"))), now=now)
++    if db.one(conn, "SELECT id FROM dbo.custom_voices WHERE tenant_id = :t AND vendor_voice_id = :vid", t=t, vid=v["id"]):
++        db.execute(conn, "UPDATE dbo.custom_voices SET name = COALESCE(:name, name), file_size_mb = COALESCE(:size, file_size_mb), "
++                         "vendor_path = COALESCE(:path, vendor_path), ftp_base_url = COALESCE(:ftp, ftp_base_url), "
++                         "vendor_user_id = COALESCE(:uid, vendor_user_id), import_type = COALESCE(:it, import_type), "
++                         "vendor_created_at = COALESCE(:ca, vendor_created_at), synced_at = :now, deleted_at = NULL "
++                         "WHERE tenant_id = :t AND vendor_voice_id = :vid", **p)
++    else:
++        p["name"] = p["name"] or f"Voice {v['id']}"
++        db.execute(conn, "INSERT INTO dbo.custom_voices (tenant_id, vendor_voice_id, name, file_size_mb, vendor_path, "
++                         "ftp_base_url, vendor_user_id, import_type, vendor_created_at, source, synced_at) VALUES "
++                         "(:t, :vid, :name, :size, :path, :ftp, :uid, :it, :ca, 'VENDOR', :now)", **p)
++
++
++def _read(t: int, result, vendor_user_id, complete: bool):
++    vt = VendorTimes(get_settings().vendor_time_zone)
++
++    def stored():
++        with db.read_only() as c:
++            return db.rows(c, COLUMNS + " WHERE (:t = 0 OR tenant_id = :t) AND deleted_at IS NULL AND vendor_voice_id IS NOT NULL "
++                                        "AND (:u IS NULL OR vendor_user_id = :u) ORDER BY name, id", t=t, u=vendor_user_id)
++
++    def persist(data):
++        seen = []
++        with db.transaction() as c:
++            for v in data:
++                if v.get("id") is not None:
++                    seen.append(v["id"])
++                    _upsert(c, t, v, vendor_user_id, vt)
++            if complete and vendor_user_id is not None:
++                frag, p = in_clause("k", seen or [-1])
++                db.execute(c, "UPDATE dbo.custom_voices SET deleted_at = :n WHERE (:t = 0 OR tenant_id = :t) AND "
++                              "vendor_user_id = :u AND deleted_at IS NULL AND vendor_voice_id IS NOT NULL AND vendor_voice_id "
++                              f"NOT IN ({frag})", n=times.to_db(times.now()), t=t, u=vendor_user_id, **p)
++            rows = [db.one(c, COLUMNS + " WHERE (:t = 0 OR tenant_id = :t) AND vendor_voice_id = :v", t=t, v=i) for i in seen]
++        return [_dto(r) for r in sorted(rows, key=lambda r: (r["name"] or "").lower())]
++
++    def map_only(data):
++        return [{"id": None, "vendorVoiceId": v.get("id"), "name": v.get("name"), "fileSizeMb": _size(v.get("fileSize")),
++                 "path": v.get("path"), "url": url(v.get("ftpPath"), v.get("path")), "vendorUserId": v.get("userId"),
++                 "importType": v.get("importType"), "createdAt": _f(vt.parse(v.get("createTime"))), "syncedAt": None}
++                for v in data]
++
++    def local():
++        rows = [_dto(r) for r in stored()]
++        return Local(rows, not rows, None)
++    return first.read(result, lambda d: len(d) == 0, persist, map_only, local)
++
++
++@router.get("")
++def list_voices(vendorUserId: int | None = None, me: AuthPrincipal = Depends(require("voice.read"))):
++    t = me.require_tenant()
++    with db.transaction() as c:      # may store the key owner on first use
++        vuid = vendor_users.vendor_user_id(c, t, vendorUserId)
++    s = _read(t, bsj.get_voices(t, vuid), vuid, True)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++@router.get("/fence")
++def fence_voices(me: AuthPrincipal = Depends(require("geofence.read"))):
++    t = me.require_tenant()
++    s = _read(t, bsj.path_voices(t), None, False)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++@router.post("")
++def upload(name: str = Form(...), file: UploadFile = File(...), vendorUserId: int | None = Form(None),
++           me: AuthPrincipal = Depends(require("voice.create"))):
++    t = me.require_tenant()
++    if not name.strip() or len(name) > 120:
++        raise ApiException(ErrorCode.INVALID_VALUE, "name is required (at most 120 characters)")
++    filename = file.filename
++    content = file.file.read(MAX_BYTES + 1)
++    if not content or not filename or not filename.lower().endswith(".wav"):
++        raise ApiException(ErrorCode.INVALID_VALUE, "A non-empty .wav file is required")
++    if len(content) > MAX_BYTES:
++        raise ApiException(ErrorCode.INVALID_VALUE, "The file may not exceed 10 MB")
++    with db.transaction() as c:      # may store the key owner on first use
++        vuid = vendor_users.vendor_user_id(c, t, vendorUserId)
++    require_write_success(bsj.add_voice(t, vuid, name.strip(), filename, content))
++    with db.transaction() as c:
++        audit.record(c, t, me.user_id, "VOICE_UPLOAD", "CUSTOM_VOICE", None, None,
++                     {"name": name.strip(), "vendorUserId": vuid, "bytes": len(content)})
++    s = _read(t, bsj.get_voices(t, vuid), vuid, True)
++    return envelope.created(s.data)
++
++
++def vendor_voice_id(conn, tenant_id: int, local_id: int) -> int:
++    r = db.one(conn, "SELECT vendor_voice_id FROM dbo.custom_voices WHERE (:t = 0 OR tenant_id = :t) AND id = :i "
++                     "AND deleted_at IS NULL", t=tenant_id, i=local_id)
++    if not r:
++        raise ApiException.not_found("Voice")
++    if r["vendor_voice_id"] is None:
++        raise ApiException(ErrorCode.INVALID_REFERENCE, "The voice is not linked to the vendor")
++    return r["vendor_voice_id"]
+diff --git a/app/polling/scheduler.py b/app/polling/scheduler.py
+index b8ca775..93fe471 100644
+--- a/app/polling/scheduler.py
++++ b/app/polling/scheduler.py
+@@ -8,10 +8,12 @@ import threading
+ 
+ from .. import db
+ from ..common.audit import request_id_var
++from ..common.times import now as times_now, to_db as times_db
+ from ..config import get_settings
+ from ..vendor import credentials
+ 
+ log = logging.getLogger(__name__)
++MAX_EXPORTS_PER_RUN = 50
+ 
+ 
+ def tenants_with_vendor() -> list[int]:
+@@ -109,6 +111,29 @@ def poll_trips() -> None:
+                 log.warning("Trip poll failed for device %s of tenant %s: %s", d["id"], tenant_id, e)
+ 
+ 
++def poll_exports() -> None:
++    """Same check as GET /video/exports/{id}: READY (with url), FAILED, or still UPLOADING."""
++    from ..modules import video
++    request_id_var.set("poll-exports")
++    cfg = get_settings()
++    after = times_now() - cfg.td("polling_export_max_age")
++    for tenant_id in tenants_with_vendor():
++        try:
++            with db.read_only() as c:
++                ids = [r["id"] for r in db.rows(
++                    c, "SELECT id FROM dbo.video_export_jobs WHERE tenant_id = :t AND status IN ('REQUESTED', 'UPLOADING') "
++                       "AND vendor_uuid IS NOT NULL AND created_at >= :a ORDER BY created_at, id", t=tenant_id,
++                    a=times_db(after))][:MAX_EXPORTS_PER_RUN]
++        except Exception as e:
++            log.warning("Video export poll failed for tenant %s: %s", tenant_id, e)
++            continue
++        for jid in ids:
++            try:
++                video.export_status(tenant_id, jid)
++            except Exception as e:
++                log.warning("Video export %s poll failed for tenant %s: %s", jid, tenant_id, e)
++
++
+ class Pollers:
+     """One daemon thread per job so a slow job never delays another (Spring used a 5-thread scheduler)."""
+ 
+@@ -131,7 +156,8 @@ class Pollers:
+         s = get_settings()
+         jobs = [("realtime", s.td("polling_realtime_interval").total_seconds(), poll_realtime),
+                 ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms),
+-                ("trips", s.td("polling_trip_interval").total_seconds(), poll_trips)]
++                ("trips", s.td("polling_trip_interval").total_seconds(), poll_trips),
++                ("exports", s.td("polling_export_interval").total_seconds(), poll_exports)]
+         for name, interval, fn in jobs:
+             t = threading.Thread(target=self._loop, args=(name, interval, fn), name=f"poll-{name}", daemon=True)
+             t.start()
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 7712967..eb3a366 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -70,7 +70,9 @@ CREATE TABLE dbo.geofence_points (geofence_id INTEGER, seq INTEGER, lon REAL, la
+ CREATE TABLE dbo.geofence_bindings (geofence_id INTEGER, target_type TEXT, target_id INTEGER);
+ CREATE TABLE dbo.geofence_events (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, geofence_id INTEGER, device_id INTEGER,
+   event_type TEXT, event_time TIMESTAMP, lat REAL, lon REAL, speed_kmh REAL, duration_sec INTEGER);
+-CREATE TABLE dbo.custom_voices (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vendor_voice_id INTEGER, name TEXT);
++CREATE TABLE dbo.custom_voices (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vendor_voice_id INTEGER, name TEXT,
++  file_size_mb REAL, vendor_path TEXT, ftp_base_url TEXT, vendor_user_id INTEGER, import_type INTEGER,
++  vendor_created_at TIMESTAMP, source TEXT, synced_at TIMESTAMP, deleted_at TIMESTAMP);
+ CREATE TABLE dbo.alarm_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, name TEXT, handling_mode TEXT,
+   process_mode TEXT, auto_outcome TEXT, popup_enabled INTEGER, notify_enabled INTEGER, sound_enabled INTEGER, group_id INTEGER,
+   priority INTEGER, enabled INTEGER, created_at TIMESTAMP, updated_at TIMESTAMP);
+@@ -112,6 +114,19 @@ CREATE TABLE dbo.device_renewals (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_i
+ CREATE TABLE dbo.maintenance_reminders (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
+   reminder_type TEXT, due_date DATE, due_mileage_km REAL, status TEXT DEFAULT 'OPEN', notified_at TIMESTAMP,
+   completed_at TIMESTAMP, created_at TIMESTAMP);
++CREATE TABLE dbo.commands (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, requested_by INTEGER, command_type TEXT,
++  vendor_endpoint TEXT, payload TEXT, target_count INTEGER, status TEXT, created_at TIMESTAMP, completed_at TIMESTAMP);
++CREATE TABLE dbo.command_targets (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, command_id INTEGER, device_id INTEGER,
++  terminal_no TEXT, vendor_command_no TEXT, status TEXT, fail_reason TEXT, result TEXT, vendor_cmd_type INTEGER,
++  vendor_result TEXT, poll_attempts INTEGER DEFAULT 0, sent_at TIMESTAMP, finished_at TIMESTAMP);
++CREATE TABLE dbo.device_passthrough_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
++  vendor_message_id TEXT, message_type INTEGER, content TEXT, vendor_created_at TIMESTAMP, vendor_updated_at TIMESTAMP,
++  synced_at TIMESTAMP);
++CREATE TABLE dbo.device_video_files (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, channel INTEGER,
++  begin_time TIMESTAMP, end_time TIMESTAMP, data_type INTEGER, stream_type INTEGER, file_size_mb REAL, synced_at TIMESTAMP);
++CREATE TABLE dbo.video_export_jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, requested_by INTEGER,
++  channel INTEGER, start_time TIMESTAMP, end_time TIMESTAMP, data_type INTEGER, stream_type INTEGER, vendor_uuid TEXT,
++  status TEXT, vendor_status INTEGER, vendor_url TEXT, error TEXT, created_at TIMESTAMP, ready_at TIMESTAMP, checked_at TIMESTAMP);
+ CREATE TABLE dbo.vehicles (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vehicle_number TEXT, vehicle_type TEXT,
+   make TEXT, model TEXT, year_of_manufacture INTEGER, chassis_number TEXT, engine_number TEXT, color TEXT,
+   status TEXT DEFAULT 'ACTIVE', remarks TEXT, passenger_capacity INTEGER, created_at TIMESTAMP, updated_at TIMESTAMP,
+diff --git a/tests/test_commands.py b/tests/test_commands.py
+new file mode 100644
+index 0000000..a899f74
+--- /dev/null
++++ b/tests/test_commands.py
+@@ -0,0 +1,69 @@
++import json
++
++import httpx
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app import db
++from app.main import create_app
++from tests.test_monitor import headers, install
++
++B = "/safe-fare/api/v1"
++
++
++def ok(data):
++    return httpx.Response(200, json={"code": 200, "msg": "ok", "data": data})
++
++
++def test_commands_flow(with_devices):
++    with db.transaction() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('command.send','','TENANT'), ('command.critical','','TENANT')"))
++    seen = {}
++
++    def vendor(req: httpx.Request):
++        p = req.url.path
++        if p.endswith("/command/textDownload"):
++            seen["text"] = dict(req.url.params)
++            return ok({"successList": [{"terminalNo": "863000000001", "commandNo": "C1"}], "failList": []})
++        if p.endswith("/command/propertiesQuery"):
++            return ok({"commandNo": "P1"})
++        if p.endswith("/command/getResult"):
++            no = req.url.params["commandNo"]
++            if no == "P1":
++                return ok({"commandNo": "P1", "result": "SUCCESS", "cmdType": 5,
++                           "resultResponse": {"iccid": "8991", "firmwareVersion": "v9"}})
++            return ok({"commandNo": no, "result": "SUCCESS", "cmdType": 1})
++        if p.endswith("/command/queryPassThroughData"):
++            return ok([{"id": "m1", "messageType": "7", "content": "AB", "createTime": "2026-11-01 10:00:00",
++                        "updateTime": "2026-11-01 10:00:00"}])
++        return ok(None)
++    install(vendor)
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    assert len(cl.get(f"{B}/commands/types", headers=h).json()["data"]) == 27
++    send = {"type": "TEXT_MESSAGE", "deviceIds": [1], "params": {"text": "hello"}}
++    assert cl.post(f"{B}/commands", json={**send, "params": {"text": ""}}, headers=h).status_code == 400
++    assert cl.post(f"{B}/commands", json={**send, "params": {"text": "x", "bad": 1}}, headers=h).status_code == 400
++    assert cl.post(f"{B}/commands", json={**send, "deviceIds": [2]}, headers=h).status_code == 409   # unlinked
++    assert cl.post(f"{B}/commands", json={"type": "OVERSPEED", "deviceIds": [1], "params": {"text": "abc"}}, headers=h).status_code == 400
++    assert cl.post(f"{B}/commands", json={"type": "MILEAGE_RESET", "deviceIds": [1], "params": {"text": "100"}},
++                   headers=h).status_code == 409                                              # needs confirm
++    r = cl.post(f"{B}/commands", json=send, headers=h)
++    assert r.status_code == 201, r.text
++    d = r.json()["data"]
++    assert d["status"] == "SENT" and d["targets"][0]["vendorCommandNo"] == "C1" and seen["text"]["terminalNo"] == "863000000001"
++    g = cl.get(f"{B}/commands/{d['id']}", headers=h).json()
++    assert g["data"]["status"] == "SUCCESS" and g["data"]["targets"][0]["vendorResult"] == "SUCCESS"
++    assert g["extend"]["source"] == "VENDOR"
++    # properties query stores terminal attributes
++    p = cl.post(f"{B}/commands", json={"type": "PROPERTIES_QUERY", "deviceIds": [1]}, headers=h).json()["data"]
++    cl.get(f"{B}/commands/{p['id']}", headers=h)
++    with db.read_only() as c:
++        row = db.one(c, "SELECT iccid, firmware_version FROM dbo.devices WHERE id = 1")
++    assert row == {"iccid": "8991", "firmware_version": "v9"}
++    assert cl.get(f"{B}/commands?type=TEXT_MESSAGE", headers=h).json()["total"] == 1
++    # pass-through
++    pt = cl.get(f"{B}/devices/1/passthrough-data?type=7&from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z", headers=h).json()
++    assert pt["data"][0]["content"] == "AB" and pt["data"][0]["messageType"] == 7
++    pt2 = cl.get(f"{B}/devices/1/passthrough-data?type=7&from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z", headers=h).json()
++    assert len(pt2["data"]) == 1                                                              # upsert, not duplicate
+diff --git a/tests/test_video.py b/tests/test_video.py
+new file mode 100644
+index 0000000..2b9302a
+--- /dev/null
++++ b/tests/test_video.py
+@@ -0,0 +1,68 @@
++import httpx
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app import db
++from app.main import create_app
++from tests.test_monitor import headers, install
++
++B = "/safe-fare/api/v1"
++
++
++def ok(data):
++    return httpx.Response(200, json={"code": 200, "msg": "ok", "data": data})
++
++
++def test_video(with_devices, monkeypatch):
++    with db.transaction() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('video.playback','','TENANT'), ('video.live','','TENANT')"))
++    st = {"up": 2, "down": False}
++
++    def vendor(req: httpx.Request):
++        if st["down"]:
++            return httpx.Response(200, json={"code": 503, "msg": "Rate limit exceeded. Please retry in 5 seconds."})
++        p = req.url.path
++        if p.endswith("/video/devRecordQuery"):
++            return ok({"listFile": [{"channel": 1, "begintime": "20261101080000", "endtime": "20261101081000",
++                                     "datatype": 0, "codetype": 1, "fireSize": 12.5},
++                                    {"channel": None, "begintime": "x"}]})
++        if p.endswith("/video/monthlyCalendar"):
++            return ok("1,5,5,40,x")
++        if p.endswith("/video/devFtpUpload"):
++            return ok({"uuid": "U-1"})
++        if p.endswith("/cmd/getUploadResult"):
++            return ok({"status": st["up"], "url": "https://f/x.mp4" if st["up"] == 0 else None})
++        if p.endswith("/video/getAvSdkTempTk"):
++            return ok({"tempTk": "TK", "createTime": "2026-11-01 10:00:00"})
++        return ok(None)
++    install(vendor)
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    q = "from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z"
++    r = cl.get(f"{B}/devices/1/recordings?{q}", headers=h).json()
++    assert r["extend"]["source"] == "VENDOR" and len(r["data"]) == 1 and r["data"][0]["fileSizeMb"] == 12.5
++    assert cl.get(f"{B}/devices/1/recordings?from=2026-11-02T00:00:00Z&to=2026-11-01T00:00:00Z", headers=h).status_code == 400
++    assert cl.get(f"{B}/devices/1/recording-calendar?month=2026-11", headers=h).json()["data"] == [1, 5]
++    st["down"] = True                                           # vendor down: stored rows are served
++    loc = cl.get(f"{B}/devices/1/recordings?{q}", headers=h).json()
++    assert loc["extend"]["source"] == "LOCAL" and len(loc["data"]) == 1
++    assert cl.get(f"{B}/devices/1/recording-calendar?month=2026-11", headers=h).json()["data"] == [1]
++    st["down"] = False
++    # export lifecycle
++    body = {"deviceId": 1, "channel": 1, "from": "2026-11-01T08:00:00Z", "to": "2026-11-01T08:10:00Z"}
++    assert cl.post(f"{B}/video/exports", json={**body, "deviceId": 2}, headers=h).status_code == 409
++    e = cl.post(f"{B}/video/exports", json=body, headers=h)
++    assert e.status_code == 201, e.text
++    jid = e.json()["data"]["id"]
++    assert e.json()["data"]["status"] == "UPLOADING"
++    assert cl.get(f"{B}/video/exports/{jid}", headers=h).json()["data"]["status"] == "UPLOADING"
++    st["up"] = 0
++    from app.polling.scheduler import poll_exports
++    import app.polling.scheduler as sch
++    monkeypatch.setattr(sch, "tenants_with_vendor", lambda: [1])
++    poll_exports()
++    done = cl.get(f"{B}/video/exports/{jid}", headers=h).json()["data"]
++    assert done["status"] == "READY" and done["url"] == "https://f/x.mp4" and done["readyAt"]
++    assert cl.get(f"{B}/video/exports", headers=h).json()["total"] == 1
++    tk = cl.get(f"{B}/video/sdk-token", headers=h).json()["data"]
++    assert tk["token"] == "TK" and tk["expiresAt"] > tk["createdAt"]
+diff --git a/tests/test_voices.py b/tests/test_voices.py
+new file mode 100644
+index 0000000..d9114bf
+--- /dev/null
++++ b/tests/test_voices.py
+@@ -0,0 +1,45 @@
++import httpx
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app import db
++from app.main import create_app
++from tests.test_monitor import headers, install
++
++B = "/safe-fare/api/v1/voices"
++
++
++def ok(data):
++    return httpx.Response(200, json={"code": 200, "msg": "ok", "data": data})
++
++
++def test_voices(seeded):
++    with db.transaction() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('voice.read','','TENANT'), ('voice.create','','TENANT'), "
++                       "('geofence.read','','TENANT')"))
++    st = {"voices": [{"id": 7, "name": "Stop", "fileSize": 1.256, "path": "/a/stop.wav", "ftpPath": "https://ftp/",
++                      "userId": 9, "importType": 1, "createTime": "2026-11-01 10:00:00"}], "added": None}
++
++    def vendor(req: httpx.Request):
++        p = req.url.path
++        if p.endswith("/user/current") or p.endswith("/user/getCurrentUser") or "current" in p:
++            return ok({"userId": 9, "userName": "k", "parentId": 0})
++        if p.endswith("/voice/getVoice"):
++            return ok(st["voices"])
++        if p.endswith("/voice/addVoice"):
++            st["added"] = req.headers["content-type"]
++            st["voices"].append({"id": 8, "name": "Next", "fileSize": 2, "path": "/a/next.wav", "userId": 9})
++            return ok(None)
++        if p.endswith("/path/getVoice"):
++            return ok([{"id": 7, "name": "Stop", "path": "/a/stop.wav"}])
++        return ok(None)
++    install(vendor)
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    r = cl.get(B, headers=h).json()
++    assert r["data"][0]["name"] == "Stop" and r["data"][0]["fileSizeMb"] == 1.26 and r["data"][0]["url"] == "https://ftp/a/stop.wav"
++    assert cl.post(B, data={"name": "x"}, files={"file": ("a.mp3", b"abc")}, headers=h).status_code == 400
++    up = cl.post(B, data={"name": "Next"}, files={"file": ("n.wav", b"RIFFxxxx", "audio/wav")}, headers=h)
++    assert up.status_code == 201, up.text
++    assert "multipart/form-data" in st["added"] and [v["name"] for v in up.json()["data"]] == ["Next", "Stop"]
++    assert cl.get(f"{B}/fence", headers=h).json()["data"][0]["vendorVoiceId"] == 7
+-- 
+2.43.0
+
