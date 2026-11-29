@@ -1,0 +1,613 @@
+From 12fa98d9484cc280c55b3514d2b9468948e0b9c8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 01:38:11 +0530
+Subject: [PATCH] Port safety analytics, scores, driver-app safety endpoints
+ and alert poll
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018vXEMcKhD5t6J2xfTSqdBE
+---
+ PORTING_STATUS.md        |   5 +-
+ app/main.py              |   4 +-
+ app/modules/alerts.py    |  10 +-
+ app/modules/driverapp.py |  98 +++++++++++++
+ app/modules/safety.py    | 290 +++++++++++++++++++++++++++++++++++++++
+ tests/test_dispatch.py   |   2 +-
+ tests/test_safety.py     | 105 ++++++++++++++
+ 7 files changed, 505 insertions(+), 9 deletions(-)
+ create mode 100644 app/modules/safety.py
+ create mode 100644 tests/test_safety.py
+
+diff --git a/PORTING_STATUS.md b/PORTING_STATUS.md
+index 4c1e8af..6e73665 100644
+--- a/PORTING_STATUS.md
++++ b/PORTING_STATUS.md
+@@ -17,11 +17,12 @@
+ | Users, roles, permission catalog, role-menu grid, menus admin, platform tenants | user/*, role/*, menu/*, platform/* | ✅ done, tested (SQLite stand-in) |
+ | Trips CRUD/summary/route + trip builder + trip poller | trip/* | ✅ done, tested |
+ | Drivers + assignments, vehicles, maintenance reminders | driver/*, vehicle/*, maintenance/* | ✅ done, tested (SQLite stand-in) |
+-| Dispatch (CRUD, conflict checks, verification, swaps), workforce (leave, shifts, checklists, availability), driver app, GPS auto start/complete + `dispatch-gps` poller (`FLEET_DISPATCH_GPS_ENABLED=true`, off by default like Java) | dispatch/*, driverapp/*, workforce/* | ✅ done, tested (SQLite stand-in). Driver-app `safety-events`, `safety-score`, `notifications/poll` ship with the safety module |
++| Dispatch (CRUD, conflict checks, verification, swaps), workforce (leave, shifts, checklists, availability), driver app, GPS auto start/complete + `dispatch-gps` poller (`FLEET_DISPATCH_GPS_ENABLED=true`, off by default like Java) | dispatch/*, driverapp/*, workforce/* | ✅ done, tested (SQLite stand-in). |
+ | Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
+ | Geofences (vendor /path/*) + events + summary | geofence/* | ✅ done, tested (voice broadcasts: VOICE mode needs custom_voices rows; voice module not ported yet) |
+ | Alarm rules | alarmrule/* | ✅ done, tested |
+-| Reports (+ Excel/PDF export), dashboard, safety, mobile | report/* (3887 lines), dashboard/*, safety/*, mobile/* | ⏳ |
++| Safety: analytics, heatmap, false positives, vehicle/driver scores, driver events + driver-app safety/poll | safety/*, driverapp | ✅ done, tested (SQLite stand-in) |
++| Reports (+ Excel/PDF export), dashboard, mobile | report/* (3887 lines), dashboard/*, mobile/* | ⏳ |
+ | Notifications + push tokens | notification/* | ✅ done, tested |
+ | Audit log API | audit/AuditController | ✅ done, tested |
+ | Commands (29 types, send, result refresh, 8.1 properties, 8.30 pass-through) | command/* | ✅ done, tested |
+diff --git a/app/main.py b/app/main.py
+index 7500ae6..f5dc857 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,10 +14,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
+ from .common import audit, envelope
+ from .common.errors import ApiException, ErrorCode
+ from .config import get_settings
+-from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, drivers, vehicles, maintenance, commands, video, voices, workforce, dispatch, driverapp, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
++from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, drivers, vehicles, maintenance, commands, video, voices, workforce, dispatch, driverapp, safety, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
+ 
+ log = logging.getLogger("safefare")
+-ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, workforce.router, dispatch.router, driverapp.router, drivers.router, vehicles.router, maintenance.router, commands.router, video.router, voices.router, platform.router, audit_logs.router]
++ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, workforce.router, dispatch.router, driverapp.router, safety.router, drivers.router, vehicles.router, maintenance.router, commands.router, video.router, voices.router, platform.router, audit_logs.router]
+ 
+ 
+ def _details(code: ErrorCode, field_errors=None) -> dict:
+diff --git a/app/modules/alerts.py b/app/modules/alerts.py
+index 99ab5c5..982eb14 100644
+--- a/app/modules/alerts.py
++++ b/app/modules/alerts.py
+@@ -104,8 +104,9 @@ def _filter(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime
+                   deviceIds=deviceIds, driverId=driverId, assigneeUserId=assigneeUserId, kind=kind, keyword=keyword)
+ 
+ 
+-def where_clause(tenant_id: int, f: Filter, safety_only: bool = False) -> tuple[str, dict]:
+-    rng = ranges.of(f.frm, f.to, DEFAULT_RANGE, MAX_RANGE)
++def where_clause(tenant_id: int, f: Filter, safety_only: bool = False, default_range=DEFAULT_RANGE,
++                 max_range=MAX_RANGE) -> tuple[str, dict]:
++    rng = ranges.of(f.frm, f.to, default_range, max_range)
+     statuses = list(OPEN) if f.openOnly else f.status
+     if statuses and any(s not in OPEN + CLOSED for s in statuses):
+         raise ApiException(ErrorCode.INVALID_VALUE, "status must be NEW, ACKNOWLEDGED, IN_PROGRESS, RESOLVED or DISMISSED")
+@@ -134,8 +135,9 @@ def _sql_params(p: dict) -> dict:
+     return {k: v for k, v in p.items() if not k.startswith("_")}
+ 
+ 
+-def search_alerts(conn, tenant_id: int, f: Filter, page_no: int, size: int, safety_only: bool = False):
+-    where, p = where_clause(tenant_id, f, safety_only)
++def search_alerts(conn, tenant_id: int, f: Filter, page_no: int, size: int, safety_only: bool = False,
++                  default_range=DEFAULT_RANGE, max_range=MAX_RANGE):
++    where, p = where_clause(tenant_id, f, safety_only, default_range, max_range)
+     base = from_sql(conn.dialect.name) + where
+     sp = _sql_params(p)
+     total = int(db.scalar(conn, "SELECT COUNT(*)" + base, **sp) or 0)
+diff --git a/app/modules/driverapp.py b/app/modules/driverapp.py
+index 6f0ac30..ca4c882 100644
+--- a/app/modules/driverapp.py
++++ b/app/modules/driverapp.py
+@@ -221,3 +221,101 @@ def my_checklists(frm: dt.datetime | None = Query(None, alias="from"), to: dt.da
+         rows = db.rows(c, workforce.CHECK_SELECT + where + " " + db.page_clause(
+             c.dialect.name, "c.submitted_at DESC, c.id DESC", paging.offset(pageNumber, pageSize), pageSize), **p)
+     return envelope.page([workforce.checklist_dto(r) for r in rows], total)
++
++
++# ---- safety (driver's own events, score, alert poll) -----------------------------------------------------------
++@router.get("/safety-events")
++def safety_events(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                  pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++                  me: AuthPrincipal = Depends(app("driver.app.safety.read"))):
++    from . import safety
++    with db.read_only() as c:
++        items, total = safety.driver_events(c, me.tenant_id, my_driver(c, me)["id"], frm, to, pageNumber, pageSize)
++    return envelope.page(items, total)
++
++
++@router.get("/safety-score")
++def safety_score(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                 me: AuthPrincipal = Depends(app("driver.app.safety.read"))):
++    from . import safety
++    with db.read_only() as c:
++        return envelope.ok(safety.driver_score(c, me.tenant_id, my_driver(c, me)["id"], frm, to))
++
++
++SEVERITIES = [("CRITICAL", 1), ("HIGH", 2), ("MEDIUM", 3), ("LOW", 4)]
++CURSOR_LOOKBACK = dt.timedelta(days=7)
++
++
++def _sev(level) -> tuple[str, int]:
++    level = int(level)
++    return next(((n, l) for n, l in SEVERITIES if l == level), ("LOW", 4))
++
++
++def _poll_alert(r: dict) -> dict:
++    from . import alerts
++    name, level = _sev(r["severity"])
++    return {"id": r["id"], "vendorAlarmId": r["vendor_alarm_id"], "category": "ALARM" if alerts.kind_of(r["category"]) == "ROUTINE" else "AI_EVENT",
++            "severity": name, "severityLevel": level, "alarmTime": alerts._f(r["alarm_time"]), "endedAt": alerts._f(r["ended_at"]),
++            "alarmTypeId": r["alarm_type_id"], "alarmName": r["alarm_name"], "deviceId": r["device_id"],
++            "vehicleName": r["device_name"], "terminalNo": r["terminal_no"], "driverId": r["driver_id"],
++            "driverName": r["driver_name"], "speedKmh": r["speed_kmh"], "lat": r["lat"], "lon": r["lon"],
++            "address": r["address"], "durationSeconds": r["duration_seconds"], "mediaStatus": r["media_status"],
++            "handlingStatus": r["handling_status"], "handlingOutcome": r["handling_outcome"]}
++
++
++@router.get("/notifications/poll")
++def poll_alerts(afterId: int | None = Query(None, ge=0), hours: int = Query(24, ge=1, le=168), openOnly: bool = False,
++                limit: int = Query(50, ge=1, le=200), me: AuthPrincipal = Depends(app("driver.app.safety.read"))):
++    """Alarms for the driver's own vehicle(s), grouped by kind and severity; pass `lastId` back as `afterId` next time."""
++    from . import alerts
++    now = times.now()
++    frm = now - (dt.timedelta(hours=hours) if afterId is None else CURSOR_LOOKBACK)
++    to = now + dt.timedelta(minutes=5)          # device clocks may run slightly ahead
++    with db.read_only() as c:
++        d = my_driver(c, me)
++        base = (alerts.from_sql(c.dialect.name) + " WHERE (:t = 0 OR a.tenant_id = :t) AND r.id = :dr AND a.alarm_time >= :f "
++                "AND a.alarm_time < :to AND (:after IS NULL OR a.id > :after) AND (:oo = 0 OR a.handling_status IN "
++                + alerts.OPEN_SQL + ")")
++        p = {"t": me.tenant_id, "dr": d["id"], "f": times.to_db(frm), "to": times.to_db(to), "after": afterId,
++             "oo": 1 if openOnly else 0}
++        counts = db.rows(c, "SELECT a.severity, CASE WHEN t.category = 3 THEN 'ROUTINE' ELSE 'AI' END AS kind, COUNT(*) AS total, "
++                            f"SUM(CASE WHEN a.handling_status IN {alerts.OPEN_SQL} THEN 1 ELSE 0 END) AS open_count, "
++                            "MAX(a.id) AS max_id" + base + " GROUP BY a.severity, CASE WHEN t.category = 3 THEN 'ROUTINE' "
++                            "ELSE 'AI' END", **p)
++
++        def total(kind, level=None, open_=False):
++            return sum(int(x["open_count" if open_ else "total"] or 0) for x in counts
++                       if x["kind"] == kind and (level is None or int(x["severity"]) == level))
++
++        def group(category, kind):
++            n = total(kind)
++            items = []
++            if n:
++                lim = alerts.SELECT + base + " AND " + alerts.KIND_FILTER + " " + db.page_clause(
++                    c.dialect.name, "a.id DESC", 0, limit)
++                items = [_poll_alert(r) for r in db.rows(c, lim, kind=kind, **p)]
++            by = []
++            for name, level in SEVERITIES:
++                mine = sorted((a for a in items if a["severityLevel"] == level), key=lambda a: a["alarmTime"], reverse=True)
++                by.append({"severity": name, "severityLevel": level, "count": total(kind, level),
++                           "open": total(kind, level, True), "items": mine})
++            return {"category": category, "total": n, "open": total(kind, None, True), "truncated": n > len(items),
++                    "bySeverity": by}
++        ai, alarms = group("AI_EVENT", "AI"), group("ALARM", "ROUTINE")
++        sev_counts, grand = [], 0
++        for name, level in SEVERITIES:
++            a_, r_ = total("AI", level), total("ROUTINE", level)
++            sev_counts.append({"severity": name, "severityLevel": level, "total": a_ + r_, "aiEvents": a_, "alarms": r_,
++                               "open": total("AI", level, True) + total("ROUTINE", level, True)})
++            grand += a_ + r_
++        if afterId is None:
++            lo = times.to_db(now - CURSOR_LOOKBACK)
++            last = db.scalar(c, "SELECT MAX(a.id)" + base, **{**p, "f": lo, "after": None, "oo": 0})
++        else:
++            last = max((int(x["max_id"]) for x in counts), default=afterId)
++        cur = drivers.current_of_driver(c, me.tenant_id, d["id"], now)
++    vehicle = None if not cur else {"deviceId": cur["device_id"], "vehicleName": cur["device_name"],
++                                    "terminalNo": cur["terminal_no"], "assignedFrom": drivers._f(cur["assigned_from"])}
++    return envelope.ok({"serverTime": drivers._f(now), "from": drivers._f(frm), "afterId": afterId, "lastId": last,
++                        "hasNew": grand > 0, "driverId": d["id"], "driverName": d["name"], "currentVehicle": vehicle,
++                        "total": grand, "severityCounts": sev_counts, "aiEvents": ai, "alarms": alarms})
+diff --git a/app/modules/safety.py b/app/modules/safety.py
+new file mode 100644
+index 0000000..dbe044c
+--- /dev/null
++++ b/app/modules/safety.py
+@@ -0,0 +1,290 @@
++"""Safety analytics (/api/v1/safety/*, /api/v1/drivers/{id}/safety-*): heatmap, false positives, analytics, scores.
++
++Reads dbo.alarms (without the passenger-count-mismatch type, which is not a safety event). Dialect-specific date maths is
++isolated in the small helpers below so the same queries run on SQL Server and on the SQLite test stand-in."""
++from __future__ import annotations
++
++import datetime as dt
++from decimal import ROUND_HALF_UP, Decimal
++
++from fastapi import APIRouter, Depends, Query
++
++from .. import db
++from ..common import envelope, paging, ranges, times
++from ..common.errors import ApiException
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from . import alerts
++
++router = APIRouter(prefix="/api/v1", tags=["safety"])
++DEFAULT_RANGE, MAX_RANGE = dt.timedelta(days=30), dt.timedelta(days=366)
++MAX_CELLS = 2000
++MIN_DISTANCE = Decimal(100)
++SAFETY_ONLY = f" AND a.alarm_type_id NOT IN ({alerts.PASSENGER_COUNT_MISMATCH})"
++PENALTY = "CASE a.severity WHEN 1 THEN 10 WHEN 2 THEN 5 WHEN 3 THEN 2 ELSE 1 END"
++SEVERITY_LABELS = {1: "Severe", 2: "Moderate", 3: "General"}
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _dec(v, default=None):
++    return default if v is None else Decimal(str(v))
++
++
++def _d(conn, mssql: str, other: str) -> str:
++    return mssql if conn.dialect.name == "mssql" else other
++
++
++def _top(conn, n: int, order_by: str) -> str:
++    """Trailing 'top n' clause (ORDER BY ... included) for a grouped query."""
++    return " " + db.page_clause(conn.dialect.name, order_by, 0, n)
++
++
++def _range(frm, to):
++    return ranges.of(frm, to, DEFAULT_RANGE, MAX_RANGE)
++
++
++def _p(tenant_id: int, rng) -> dict:
++    return {"t": tenant_id, "f": times.to_db(rng.start), "to": times.to_db(rng.end)}
++
++
++def _i(v) -> int:
++    return int(v or 0)
++
++
++# ---- scores -----------------------------------------------------------------------------------------------------
++def score_value(penalty: int, distance_km) -> Decimal:
++    km = MIN_DISTANCE if distance_km is None or distance_km < MIN_DISTANCE else distance_km
++    deduction = (Decimal(penalty) * 100 / km).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
++    s = Decimal(100) - deduction
++    return Decimal("0.0") if s < 0 else s.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
++
++
++def grade(score: Decimal) -> str:
++    s = float(score)
++    return "A" if s >= 90 else "B" if s >= 75 else "C" if s >= 60 else "D"
++
++
++def score_dto(r: dict) -> dict:
++    penalty, km = _i(r["penalty"]), _dec(r["km"])
++    s = score_value(penalty, km)
++    return {"id": r["id"], "name": r["name"], "alarmCount": _i(r["n"]), "severeCount": _i(r["severe"]),
++            "penaltyPoints": penalty, "distanceKm": km if km is not None else Decimal(0), "tripCount": _i(r["trips"]),
++            "score": s, "grade": grade(s)}
++
++
++def _sorted_scores(rows: list[dict]) -> list[dict]:
++    return sorted(map(score_dto, rows), key=lambda x: (x["score"], (x["name"] or "").lower()))
++
++
++def vehicle_scores_rows(conn, tenant_id: int, rng) -> list[dict]:
++    return db.rows(conn, f"""WITH ax AS (SELECT a.device_id AS k, COUNT(*) AS n, SUM(CASE WHEN a.severity = 1 THEN 1 ELSE 0 END) AS severe,
++                SUM({PENALTY}) AS penalty FROM dbo.alarms a WHERE (:t = 0 OR a.tenant_id = :t) AND a.alarm_time >= :f
++                AND a.alarm_time < :to{SAFETY_ONLY} GROUP BY a.device_id),
++             tx AS (SELECT device_id AS k, SUM(distance_km) AS km, COUNT(*) AS trips FROM dbo.trips
++                WHERE (:t = 0 OR tenant_id = :t) AND start_time >= :f AND start_time < :to GROUP BY device_id)
++        SELECT d.id, d.name, ax.n, ax.severe, ax.penalty, tx.km, tx.trips FROM dbo.devices d
++        LEFT JOIN ax ON ax.k = d.id LEFT JOIN tx ON tx.k = d.id
++        WHERE (:t = 0 OR d.tenant_id = :t) AND d.deleted_at IS NULL""", **_p(tenant_id, rng))
++
++
++def driver_scores_rows(conn, tenant_id: int, rng, driver_id: int | None) -> list[dict]:
++    frm = alerts.from_sql(conn.dialect.name)
++    p = _p(tenant_id, rng)
++    if driver_id is not None:
++        p["dr"] = driver_id
++    return db.rows(conn, f"""WITH ax AS (SELECT r.id AS k, COUNT(*) AS n, SUM(CASE WHEN a.severity = 1 THEN 1 ELSE 0 END) AS severe,
++                SUM({PENALTY}) AS penalty {frm} WHERE (:t = 0 OR a.tenant_id = :t) AND a.alarm_time >= :f
++                AND a.alarm_time < :to AND r.id IS NOT NULL{SAFETY_ONLY} GROUP BY r.id),
++             tx AS (SELECT driver_id AS k, SUM(distance_km) AS km, COUNT(*) AS trips FROM dbo.trips
++                WHERE (:t = 0 OR tenant_id = :t) AND start_time >= :f AND start_time < :to AND driver_id IS NOT NULL
++                GROUP BY driver_id)
++        SELECT dr.id, dr.name, ax.n, ax.severe, ax.penalty, tx.km, tx.trips FROM dbo.drivers dr
++        LEFT JOIN ax ON ax.k = dr.id LEFT JOIN tx ON tx.k = dr.id
++        WHERE (:t = 0 OR dr.tenant_id = :t) AND dr.deleted_at IS NULL"""
++        + (" AND dr.id = :dr" if driver_id is not None else " AND dr.status = 'ACTIVE'"), **p)
++
++
++def driver_score(conn, tenant_id: int, driver_id: int, frm, to) -> dict:
++    rng = _range(frm, to)
++    rows = driver_scores_rows(conn, tenant_id, rng, driver_id)
++    if not rows:
++        raise ApiException.not_found("Driver")
++    by_type = db.rows(conn, "SELECT a.alarm_type_id, t.label, COUNT(*) AS n" + alerts.from_sql(conn.dialect.name)
++                      + " WHERE (:t = 0 OR a.tenant_id = :t) AND a.alarm_time >= :f AND a.alarm_time < :to AND r.id = :dr"
++                      + SAFETY_ONLY + " GROUP BY a.alarm_type_id, t.label ORDER BY n DESC",
++                      **_p(tenant_id, rng), dr=driver_id)
++    return {"from": _f(rng.start), "to": _f(rng.end), "score": score_dto(rows[0]),
++            "byType": [{"key": str(r["alarm_type_id"]), "label": r["label"], "count": _i(r["n"])} for r in by_type]}
++
++
++def driver_events(conn, tenant_id: int, driver_id: int, frm, to, page_number: int, page_size: int):
++    f = alerts.Filter(frm=frm, to=to, driverId=driver_id)
++    return alerts.search_alerts(conn, tenant_id, f, page_number, page_size, safety_only=True,
++                                default_range=DEFAULT_RANGE, max_range=MAX_RANGE)
++
++
++# ---- analytics --------------------------------------------------------------------------------------------------
++def analytics(conn, tenant_id: int, frm, to) -> dict:
++    rng = _range(frm, to)
++    p = _p(tenant_id, rng)
++    base = (alerts.from_sql(conn.dialect.name) + " WHERE (:t = 0 OR a.tenant_id = :t) AND a.alarm_time >= :f "
++            "AND a.alarm_time < :to" + SAFETY_ONLY)
++    secs = _d(conn, "CAST(DATEDIFF(SECOND, a.alarm_time, a.handled_at) AS float)",
++              "((julianday(a.handled_at) - julianday(a.alarm_time)) * 86400.0)")
++    t = db.one(conn, f"""SELECT COUNT(*) AS total, SUM(CASE WHEN a.handling_status IN {alerts.OPEN_SQL} THEN 1 ELSE 0 END) AS open_count,
++            SUM(CASE WHEN a.handling_status = 'RESOLVED' THEN 1 ELSE 0 END) AS resolved,
++            SUM(CASE WHEN a.handling_status = 'DISMISSED' THEN 1 ELSE 0 END) AS dismissed,
++            SUM(CASE WHEN t.category = 3 THEN 0 ELSE 1 END) AS ai, SUM(CASE WHEN t.category = 3 THEN 1 ELSE 0 END) AS routine,
++            SUM(CASE WHEN a.severity = 1 THEN 1 ELSE 0 END) AS severe,
++            AVG(CASE WHEN a.handled_at IS NOT NULL THEN {secs} / 60 END) AS avg_resolution""" + base, **p)
++    avg = None if t["avg_resolution"] is None else round(float(t["avg_resolution"]) * 10) / 10.0
++    totals = {"total": _i(t["total"]), "open": _i(t["open_count"]), "resolved": _i(t["resolved"]),
++              "dismissed": _i(t["dismissed"]), "ai": _i(t["ai"]), "routine": _i(t["routine"]), "severe": _i(t["severe"]),
++              "avgResolutionMinutes": avg}
++    by_sev = [{"key": str(r["severity"]), "label": SEVERITY_LABELS.get(r["severity"], "Notice"), "count": _i(r["n"])}
++              for r in db.rows(conn, "SELECT a.severity, COUNT(*) AS n" + base + " GROUP BY a.severity ORDER BY a.severity", **p)]
++    by_type = [{"key": str(r["alarm_type_id"]), "label": r["label"], "count": _i(r["n"])} for r in db.rows(
++        conn, "SELECT a.alarm_type_id, t.label, COUNT(*) AS n" + base + " GROUP BY a.alarm_type_id, t.label"
++        + _top(conn, 10, "n DESC"), **p)]
++    day = _d(conn, "CAST(a.alarm_time AS date)", "date(a.alarm_time)")
++    by_day = [{"day": r["day"] if isinstance(r["day"], dt.date) and not isinstance(r["day"], dt.datetime)
++               else dt.date.fromisoformat(str(r["day"])[:10]), "count": _i(r["n"]), "severe": _i(r["severe"])}
++              for r in db.rows(conn, f"SELECT {day} AS day, COUNT(*) AS n, SUM(CASE WHEN a.severity = 1 THEN 1 ELSE 0 END) "
++                                     f"AS severe{base} GROUP BY {day} ORDER BY day", **p)]
++    hour = _d(conn, "DATEPART(HOUR, a.alarm_time)", "CAST(strftime('%H', a.alarm_time) AS INTEGER)")
++    by_hour = [{"key": str(int(r["h"])), "label": f"{int(r['h']):02d}:00", "count": _i(r["n"])}
++               for r in db.rows(conn, f"SELECT {hour} AS h, COUNT(*) AS n{base} GROUP BY {hour} ORDER BY h", **p)]
++
++    def ranked(r):
++        return {"id": r["k"], "name": r["name"], "count": _i(r["n"]), "penaltyPoints": _i(r["penalty"])}
++    top_v = [ranked(r) for r in db.rows(conn, f"SELECT a.device_id AS k, d.name, COUNT(*) AS n, SUM({PENALTY}) AS penalty{base} "
++                                              "GROUP BY a.device_id, d.name" + _top(conn, 5, "penalty DESC, n DESC"), **p)]
++    top_d = [ranked(r) for r in db.rows(conn, f"SELECT r.id AS k, r.name, COUNT(*) AS n, SUM({PENALTY}) AS penalty{base} "
++                                              "AND r.id IS NOT NULL GROUP BY r.id, r.name"
++                                        + _top(conn, 5, "penalty DESC, n DESC"), **p)]
++    return {"from": _f(rng.start), "to": _f(rng.end), "totals": totals, "bySeverity": by_sev, "byType": by_type,
++            "byDay": by_day, "byHour": by_hour, "topVehicles": top_v, "topDrivers": top_d}
++
++
++# ---- heatmap + false positives ----------------------------------------------------------------------------------
++def _floor(conn, expr: str) -> str:
++    if conn.dialect.name == "mssql":
++        return f"FLOOR({expr})"
++    return f"(CAST({expr} AS INTEGER) - CASE WHEN ({expr}) < CAST({expr} AS INTEGER) THEN 1 ELSE 0 END)"
++
++
++def heatmap(conn, tenant_id: int, frm, to, cell: float, type_ids, max_sev, south, west, north, east) -> dict:
++    rng = _range(frm, to)
++    p = {**_p(tenant_id, rng), "cell": cell, "sev": max_sev, "south": south, "west": west, "north": north, "east": east}
++    types = ""
++    if type_ids:
++        marks, tp = ", ".join(f":ty{i}" for i in range(len(type_ids))), {f"ty{i}": v for i, v in enumerate(type_ids)}
++        types, p = f" AND a.alarm_type_id IN ({marks})", {**p, **tp}
++    sql = (f"SELECT g.gy, g.gx, COUNT(*) AS n, SUM(CASE WHEN g.severity <= 2 THEN 1 ELSE 0 END) AS severe FROM "
++           f"(SELECT {_floor(conn, 'a.lat / :cell')} AS gy, {_floor(conn, 'a.lon / :cell')} AS gx, a.severity "
++           "FROM dbo.alarms a WHERE (:t = 0 OR a.tenant_id = :t) AND a.alarm_time >= :f AND a.alarm_time < :to "
++           "AND a.lat IS NOT NULL AND a.lon IS NOT NULL AND NOT (a.lat = 0 AND a.lon = 0)" + SAFETY_ONLY + types +
++           " AND (:sev IS NULL OR a.severity <= :sev) AND (:south IS NULL OR a.lat >= :south) "
++           "AND (:north IS NULL OR a.lat <= :north) AND (:west IS NULL OR a.lon >= :west) "
++           "AND (:east IS NULL OR a.lon <= :east)) g GROUP BY g.gy, g.gx" + _top(conn, MAX_CELLS + 1, "COUNT(*) DESC"))
++    cells = [{"lat": round((float(r["gy"]) + 0.5) * cell, 6), "lon": round((float(r["gx"]) + 0.5) * cell, 6),
++              "count": _i(r["n"]), "severeCount": _i(r["severe"])} for r in db.rows(conn, sql, **p)]
++    truncated = len(cells) > MAX_CELLS
++    shown = cells[:MAX_CELLS]
++    return {"from": _f(rng.start), "to": _f(rng.end), "cellDegrees": cell, "alarmCount": sum(c["count"] for c in shown),
++            "truncated": truncated, "cells": shown}
++
++
++def _rate(fp: int, handled: int):
++    return None if handled == 0 else round(fp * 1000.0 / handled) / 1000.0
++
++
++def false_positives(conn, tenant_id: int, frm, to) -> dict:
++    rng = _range(frm, to)
++    p = _p(tenant_id, rng)
++    counts = ("COUNT(*) AS total, SUM(CASE WHEN a.handling_status IN ('RESOLVED','DISMISSED') THEN 1 ELSE 0 END) AS handled, "
++              "SUM(CASE WHEN a.handling_outcome = 'FALSE_POSITIVE' THEN 1 ELSE 0 END) AS fp")
++    where = " WHERE (:t = 0 OR a.tenant_id = :t) AND a.alarm_time >= :f AND a.alarm_time < :to" + SAFETY_ONLY
++    order = "SUM(CASE WHEN a.handling_outcome = 'FALSE_POSITIVE' THEN 1 ELSE 0 END) DESC, COUNT(*) DESC"
++    totals = db.one(conn, f"SELECT {counts} FROM dbo.alarms a{where}", **p)
++
++    def fp_row(r):
++        h, f = _i(r["handled"]), _i(r["fp"])
++        return {"id": r["id"], "name": r["name"], "terminalNo": r["terminal_no"], "total": _i(r["total"]), "handled": h,
++                "falsePositives": f, "falsePositiveRate": _rate(f, h)}
++    by_type = [fp_row(r) for r in db.rows(
++        conn, f"SELECT t.id, t.label AS name, NULL AS terminal_no, {counts} FROM dbo.alarms a "
++              f"JOIN dbo.alarm_types t ON t.id = a.alarm_type_id{where} GROUP BY t.id, t.label"
++              + _top(conn, 50, order), **p)]
++    by_dev = [fp_row(r) for r in db.rows(
++        conn, f"SELECT d.id, d.name, d.terminal_no, {counts} FROM dbo.alarms a JOIN dbo.devices d ON d.id = a.device_id"
++              f"{where} GROUP BY d.id, d.name, d.terminal_no" + _top(conn, 50, order), **p)]
++    h, f = _i(totals["handled"]), _i(totals["fp"])
++    return {"from": _f(rng.start), "to": _f(rng.end), "total": _i(totals["total"]), "handled": h, "falsePositives": f,
++            "falsePositiveRate": _rate(f, h), "byAlarmType": by_type, "byDevice": by_dev}
++
++
++# ---- endpoints --------------------------------------------------------------------------------------------------
++READ = "alarm.read"
++
++
++@router.get("/safety/heatmap")
++def heatmap_ep(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++               cellDegrees: float = Query(0.01, ge=0.001, le=1), alarmTypeIds: list[int] | None = Query(None),
++               maxSeverity: int | None = Query(None, ge=1, le=4), south: float | None = None, west: float | None = None,
++               north: float | None = None, east: float | None = None, me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(heatmap(c, me.tenant_id, frm, to, cellDegrees, alarmTypeIds, maxSeverity, south, west, north, east))
++
++
++@router.get("/safety/false-positives")
++def false_positives_ep(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                       me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(false_positives(c, me.tenant_id, frm, to))
++
++
++@router.get("/safety/analytics")
++def analytics_ep(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                 me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(analytics(c, me.tenant_id, frm, to))
++
++
++@router.get("/safety/scores/vehicles")
++def vehicle_scores(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                   pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++                   me: AuthPrincipal = Depends(require(READ))):
++    rng = _range(frm, to)
++    with db.read_only() as c:
++        items, total = paging.slice_list(_sorted_scores(vehicle_scores_rows(c, me.tenant_id, rng)), pageNumber, pageSize)
++    return envelope.page(items, total)
++
++
++@router.get("/safety/scores/drivers")
++def driver_scores(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                  pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++                  me: AuthPrincipal = Depends(require(READ))):
++    rng = _range(frm, to)
++    with db.read_only() as c:
++        items, total = paging.slice_list(_sorted_scores(driver_scores_rows(c, me.tenant_id, rng, None)), pageNumber, pageSize)
++    return envelope.page(items, total)
++
++
++@router.get("/drivers/{did}/safety-score")
++def driver_score_ep(did: int, frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                    me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(driver_score(c, me.tenant_id, did, frm, to))
++
++
++@router.get("/drivers/{did}/safety-events")
++def driver_events_ep(did: int, frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                     pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++                     me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        items, total = driver_events(c, me.tenant_id, did, frm, to, pageNumber, pageSize)
++    return envelope.page(items, total)
+diff --git a/tests/test_dispatch.py b/tests/test_dispatch.py
+index bfd3cfa..6ab1e1a 100644
+--- a/tests/test_dispatch.py
++++ b/tests/test_dispatch.py
+@@ -13,7 +13,7 @@ PERMS = ["dispatch.read", "dispatch.create", "dispatch.update", "workforce.read"
+          "own.data.read", "driver.app.profile.read", "driver.app.profile.update", "driver.app.work.read",
+          "driver.app.work.respond", "driver.app.work.execute", "driver.app.swap.create", "driver.app.shift.read",
+          "driver.app.shift.start", "driver.app.shift.end", "driver.app.leave.read", "driver.app.leave.create",
+-         "driver.app.leave.cancel", "driver.app.checklist.read", "driver.app.checklist.submit"]
++         "driver.app.leave.cancel", "driver.app.checklist.read", "driver.app.checklist.submit", "driver.app.safety.read"]
+ 
+ 
+ def _utc():
+diff --git a/tests/test_safety.py b/tests/test_safety.py
+new file mode 100644
+index 0000000..8a17a15
+--- /dev/null
++++ b/tests/test_safety.py
+@@ -0,0 +1,105 @@
++import datetime as dt
++from decimal import Decimal
++
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app import db
++from app.main import create_app
++from app.modules import safety
++from tests.test_dispatch import PERMS, driver_headers
++from tests.test_monitor import headers
++
++B = "/safe-fare/api/v1"
++
++
++def _utc():
++    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0, tzinfo=None)
++
++
++def seed(eng):
++    now = _utc()
++    with eng.begin() as c:
++        for p in PERMS + ["alarm.read", "alarm.handle"]:
++            c.execute(text("INSERT INTO dbo.permissions VALUES (:p,'','TENANT')"), {"p": p})
++        c.execute(text("INSERT INTO dbo.alarm_types (id, code, label, category, default_severity, is_active) VALUES "
++                       "(7,'DROWSY','Drowsy',1,1,1), (30,'OVERSPEED','Overspeed',3,3,1), (100001,'PAX','Pax',3,3,1)"))
++        c.execute(text("INSERT INTO dbo.drivers (tenant_id, user_id, name, status) VALUES (1, NULL, 'Ravi', 'ACTIVE'), "
++                       "(1, NULL, 'Quiet', 'ACTIVE')"))
++        c.execute(text("INSERT INTO dbo.device_driver_assignments (tenant_id, device_id, driver_id, assigned_from) "
++                       "VALUES (1, 1, 1, '2020-01-01 00:00:00')"))
++        c.execute(text("INSERT INTO dbo.trips (tenant_id, device_id, driver_id, start_time, distance_km) "
++                       "VALUES (1, 1, 1, :t, 200)"), {"t": now - dt.timedelta(hours=5)})
++        rows = [("A1", 7, 1, "RESOLVED", "FALSE_POSITIVE", 12.0, 77.0), ("A2", 7, 1, "NEW", None, 12.001, 77.001),
++                ("A3", 30, 3, "DISMISSED", None, 13.5, 78.5), ("A4", 100001, 3, "NEW", None, 12.0, 77.0)]
++        for i, (vid, ty, sev, st, oc, lat, lon) in enumerate(rows):
++            at = now - dt.timedelta(hours=2, minutes=i)
++            c.execute(text("INSERT INTO dbo.alarms (tenant_id, device_id, alarm_type_id, vendor_alarm_id, alarm_time, severity, "
++                           "handling_status, handling_outcome, handled_at, lat, lon, ingested_at) VALUES (1, 1, :ty, :v, :at, :sev, "
++                           ":st, :oc, :h, :lat, :lon, :at)"),
++                      {"ty": ty, "v": vid, "at": at, "sev": sev, "st": st, "oc": oc, "lat": lat, "lon": lon,
++                       "h": at + dt.timedelta(minutes=10) if st in ("RESOLVED", "DISMISSED") else None})
++
++
++def test_score_math():
++    assert safety.score_value(0, None) == Decimal("100.0")
++    assert safety.score_value(20, Decimal(200)) == Decimal("90.0")          # 20*100/200 = 10 points off
++    assert safety.score_value(20, Decimal(10)) == Decimal("80.0")           # distance floor of 100 km
++    assert safety.score_value(1000, Decimal(100)) == Decimal("0.0")
++    assert [safety.grade(Decimal(x)) for x in ("95", "80", "65", "10")] == ["A", "B", "C", "D"]
++
++
++def test_safety_endpoints(with_devices):
++    seed(with_devices)
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    a = cl.get(f"{B}/safety/analytics", headers=h).json()["data"]
++    assert a["totals"]["total"] == 3 and a["totals"]["resolved"] == 1 and a["totals"]["open"] == 1       # PAX excluded
++    assert a["totals"]["severe"] == 2 and a["totals"]["avgResolutionMinutes"] == 10.0
++    assert {s["label"] for s in a["bySeverity"]} == {"Severe", "General"}
++    assert a["byType"][0]["label"] == "Drowsy" and a["byType"][0]["count"] == 2
++    assert sum(x["count"] for x in a["byDay"]) == 3 and sum(x["count"] for x in a["byHour"]) == 3
++    assert a["topVehicles"][0]["name"] == "bus-1" and a["topVehicles"][0]["penaltyPoints"] == 22
++    assert a["topDrivers"][0]["name"] == "Ravi"
++    fp = cl.get(f"{B}/safety/false-positives", headers=h).json()["data"]
++    assert fp["handled"] == 2 and fp["falsePositives"] == 1 and fp["falsePositiveRate"] == 0.5
++    assert fp["byAlarmType"][0]["name"] == "Drowsy" and fp["byDevice"][0]["terminalNo"] == "863000000001"
++    hm = cl.get(f"{B}/safety/heatmap?cellDegrees=0.01", headers=h).json()["data"]
++    assert hm["alarmCount"] == 3 and hm["truncated"] is False
++    top = hm["cells"][0]
++    assert top["count"] == 2 and top["severeCount"] == 2 and abs(top["lat"] - 12.005) < 1e-6
++    assert cl.get(f"{B}/safety/heatmap?maxSeverity=1&south=13", headers=h).json()["data"]["alarmCount"] == 0
++    assert cl.get(f"{B}/safety/heatmap?cellDegrees=5", headers=h).status_code == 400
++    vs = cl.get(f"{B}/safety/scores/vehicles", headers=h).json()
++    bus = next(x for x in vs["data"] if x["name"] == "bus-1")
++    assert bus["penaltyPoints"] == 22 and bus["distanceKm"] == 200 and float(bus["score"]) == 89.0 and bus["grade"] == "B"
++    ds = cl.get(f"{B}/safety/scores/drivers", headers=h).json()["data"]
++    assert [d["name"] for d in ds] == ["Ravi", "Quiet"] and ds[1]["score"] == 100.0 and ds[1]["grade"] == "A"
++    one = cl.get(f"{B}/drivers/1/safety-score", headers=h).json()["data"]
++    assert one["score"]["name"] == "Ravi" and one["byType"][0]["label"] == "Drowsy"
++    assert cl.get(f"{B}/drivers/99/safety-score", headers=h).status_code == 404
++    ev = cl.get(f"{B}/drivers/1/safety-events", headers=h).json()
++    assert ev["total"] == 3 and all(e["driverName"] == "Ravi" for e in ev["data"])
++    assert cl.get(f"{B}/safety/analytics?from=2020-01-01T00:00:00Z&to=2022-01-01T00:00:00Z", headers=h).status_code == 400
++
++
++def test_driver_app_safety_and_poll(with_devices):
++    seed(with_devices)
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    dh = driver_headers(cl)          # Dan -> driver 1 (Ravi's row id 1 gets linked to the new user)
++    D = f"{B}/driver"
++    assert cl.get(f"{D}/safety-events", headers=dh).json()["total"] == 3
++    assert cl.get(f"{D}/safety-score", headers=dh).json()["data"]["score"]["penaltyPoints"] == 22
++    assert cl.get(f"{D}/safety-events", headers=h).status_code == 403
++    p = cl.get(f"{D}/notifications/poll", headers=dh).json()["data"]
++    assert p["hasNew"] is True and p["total"] == 4 and p["lastId"] == 4        # poll includes every alarm kind
++    assert p["aiEvents"]["total"] == 2 and p["alarms"]["total"] == 2
++    crit = next(s for s in p["aiEvents"]["bySeverity"] if s["severity"] == "CRITICAL")
++    assert crit["count"] == 2 and crit["open"] == 1 and len(crit["items"]) == 2
++    assert p["currentVehicle"]["vehicleName"] == "bus-1"
++    n = cl.get(f"{D}/notifications/poll?afterId={p['lastId']}", headers=dh).json()["data"]
++    assert n["hasNew"] is False and n["total"] == 0 and n["lastId"] == 4
++    only = cl.get(f"{D}/notifications/poll?openOnly=true", headers=dh).json()["data"]
++    assert only["total"] == 2
++    assert cl.get(f"{D}/notifications/poll?limit=0", headers=dh).status_code == 400
+-- 
+2.43.0
+

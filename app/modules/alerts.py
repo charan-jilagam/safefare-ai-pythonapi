@@ -104,8 +104,9 @@ def _filter(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime
                   deviceIds=deviceIds, driverId=driverId, assigneeUserId=assigneeUserId, kind=kind, keyword=keyword)
 
 
-def where_clause(tenant_id: int, f: Filter, safety_only: bool = False) -> tuple[str, dict]:
-    rng = ranges.of(f.frm, f.to, DEFAULT_RANGE, MAX_RANGE)
+def where_clause(tenant_id: int, f: Filter, safety_only: bool = False, default_range=DEFAULT_RANGE,
+                 max_range=MAX_RANGE) -> tuple[str, dict]:
+    rng = ranges.of(f.frm, f.to, default_range, max_range)
     statuses = list(OPEN) if f.openOnly else f.status
     if statuses and any(s not in OPEN + CLOSED for s in statuses):
         raise ApiException(ErrorCode.INVALID_VALUE, "status must be NEW, ACKNOWLEDGED, IN_PROGRESS, RESOLVED or DISMISSED")
@@ -134,8 +135,9 @@ def _sql_params(p: dict) -> dict:
     return {k: v for k, v in p.items() if not k.startswith("_")}
 
 
-def search_alerts(conn, tenant_id: int, f: Filter, page_no: int, size: int, safety_only: bool = False):
-    where, p = where_clause(tenant_id, f, safety_only)
+def search_alerts(conn, tenant_id: int, f: Filter, page_no: int, size: int, safety_only: bool = False,
+                  default_range=DEFAULT_RANGE, max_range=MAX_RANGE):
+    where, p = where_clause(tenant_id, f, safety_only, default_range, max_range)
     base = from_sql(conn.dialect.name) + where
     sp = _sql_params(p)
     total = int(db.scalar(conn, "SELECT COUNT(*)" + base, **sp) or 0)

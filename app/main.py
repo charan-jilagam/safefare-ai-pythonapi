@@ -14,10 +14,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .common import audit, envelope
 from .common.errors import ApiException, ErrorCode
 from .config import get_settings
-from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, drivers, vehicles, maintenance, commands, video, voices, workforce, dispatch, driverapp, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
+from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, drivers, vehicles, maintenance, commands, video, voices, workforce, dispatch, driverapp, safety, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
 
 log = logging.getLogger("safefare")
-ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, workforce.router, dispatch.router, driverapp.router, drivers.router, vehicles.router, maintenance.router, commands.router, video.router, voices.router, platform.router, audit_logs.router]
+ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, workforce.router, dispatch.router, driverapp.router, safety.router, drivers.router, vehicles.router, maintenance.router, commands.router, video.router, voices.router, platform.router, audit_logs.router]
 
 
 def _details(code: ErrorCode, field_errors=None) -> dict:

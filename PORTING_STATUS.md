@@ -17,11 +17,12 @@
 | Users, roles, permission catalog, role-menu grid, menus admin, platform tenants | user/*, role/*, menu/*, platform/* | ✅ done, tested (SQLite stand-in) |
 | Trips CRUD/summary/route + trip builder + trip poller | trip/* | ✅ done, tested |
 | Drivers + assignments, vehicles, maintenance reminders | driver/*, vehicle/*, maintenance/* | ✅ done, tested (SQLite stand-in) |
-| Dispatch (CRUD, conflict checks, verification, swaps), workforce (leave, shifts, checklists, availability), driver app, GPS auto start/complete + `dispatch-gps` poller (`FLEET_DISPATCH_GPS_ENABLED=true`, off by default like Java) | dispatch/*, driverapp/*, workforce/* | ✅ done, tested (SQLite stand-in). Driver-app `safety-events`, `safety-score`, `notifications/poll` ship with the safety module |
+| Dispatch (CRUD, conflict checks, verification, swaps), workforce (leave, shifts, checklists, availability), driver app, GPS auto start/complete + `dispatch-gps` poller (`FLEET_DISPATCH_GPS_ENABLED=true`, off by default like Java) | dispatch/*, driverapp/*, workforce/* | ✅ done, tested (SQLite stand-in). |
 | Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
 | Geofences (vendor /path/*) + events + summary | geofence/* | ✅ done, tested (voice broadcasts: VOICE mode needs custom_voices rows; voice module not ported yet) |
 | Alarm rules | alarmrule/* | ✅ done, tested |
-| Reports (+ Excel/PDF export), dashboard, safety, mobile | report/* (3887 lines), dashboard/*, safety/*, mobile/* | ⏳ |
+| Safety: analytics, heatmap, false positives, vehicle/driver scores, driver events + driver-app safety/poll | safety/*, driverapp | ✅ done, tested (SQLite stand-in) |
+| Reports (+ Excel/PDF export), dashboard, mobile | report/* (3887 lines), dashboard/*, mobile/* | ⏳ |
 | Notifications + push tokens | notification/* | ✅ done, tested |
 | Audit log API | audit/AuditController | ✅ done, tested |
 | Commands (29 types, send, result refresh, 8.1 properties, 8.30 pass-through) | command/* | ✅ done, tested |

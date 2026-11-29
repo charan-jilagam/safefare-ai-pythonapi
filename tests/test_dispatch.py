@@ -13,7 +13,7 @@ PERMS = ["dispatch.read", "dispatch.create", "dispatch.update", "workforce.read"
          "own.data.read", "driver.app.profile.read", "driver.app.profile.update", "driver.app.work.read",
          "driver.app.work.respond", "driver.app.work.execute", "driver.app.swap.create", "driver.app.shift.read",
          "driver.app.shift.start", "driver.app.shift.end", "driver.app.leave.read", "driver.app.leave.create",
-         "driver.app.leave.cancel", "driver.app.checklist.read", "driver.app.checklist.submit"]
+         "driver.app.leave.cancel", "driver.app.checklist.read", "driver.app.checklist.submit", "driver.app.safety.read"]
 
 
 def _utc():
