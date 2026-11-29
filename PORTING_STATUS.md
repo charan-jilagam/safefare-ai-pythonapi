@@ -1,0 +1,32 @@
+# Port status (Java → Python)
+
+| Area | Java | Status |
+|---|---|---|
+| Config, DB access, error codes, envelope, time zones, paging | common/* | ✅ done |
+| JWT + RBAC + tenant context (X-Tenant-Id, platform all-tenants reads) | security/* | ✅ done |
+| Vendor client + status model + vendor-first policy + all BSJ endpoints | vendor/* | ✅ done |
+| Auth: login / refresh (rotation + reuse detection) / logout, lockout | auth/* | ✅ done |
+| /me: profile, password, menus, permissions, preferences | user/Me*, menu/Screen* | ✅ done |
+| Realtime monitor (3.1) + realtime poller | monitor/MonitorService, polling | ✅ done |
+| Track playback (3.2) | monitor/TrackService | ⏳ next |
+| Groups (create/list/fallback tested); devices, transfer, asset tree, renewals (written, NOT yet tested) | asset/* | 🟡 |
+| Vendor users | vendoruser/* | 🟡 written, not tested |
+| Alarms (5.1/5.4/5.8) + alarm poller + alerts | alarm/*, alert/* | ⏳ |
+| Reference data + static status catalog | reference/* | ✅ done, tested |
+| Users / roles / permissions / menus admin, tenants (platform) | user/*, role/*, menu/*, platform/* | ⏳ |
+| Trips + trip builder | trip/* | ⏳ |
+| Dispatch, driver app, workforce | dispatch/*, driverapp/*, workforce/* | ⏳ |
+| Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
+| Geofences + events, alarm rules | geofence/*, alarmrule/* | ⏳ |
+| Reports (+ Excel/PDF export), dashboard, safety, mobile | report/* (3887 lines), dashboard/*, safety/*, mobile/* | ⏳ |
+| Notifications + push tokens | notification/* | ✅ done, tested |
+| Commands, video, voice, audit log API, assistant, search | command/*, video/*, voice/*, … | ⏳ |
+
+Porting recipe for each remaining module (keeps behaviour identical):
+1. `modules/<name>.py` with an `APIRouter(prefix="/api/v1/...")`; endpoints are plain `def` (run in the thread pool).
+2. Permission: `Depends(require("device.read"))` ← the controller's `@PreAuthorize`.
+3. SQL: copy the repository's native SQL / JPQL into `db.rows(...)` with `:named` params; scope by `me.tenant_id`
+   (`0` = all tenants for platform admins).
+4. Vendor reads go through `vendor.first.read(...)`; vendor writes through `require_write_success(...)` *before* any
+   local change.
+5. Register the router in `app/main.py` and add a test next to `tests/test_monitor.py`.
