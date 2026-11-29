@@ -2,6 +2,7 @@
 instances enable polling on ONE only (FLEET_POLLING_ENABLED)."""
 from __future__ import annotations
 
+import datetime as dt  # noqa: F401
 import logging
 import threading
 
@@ -32,6 +33,63 @@ def poll_realtime() -> None:
             log.warning("Realtime poll failed for tenant %s: %s", tenant_id, e)
 
 
+_alarms_fetched_until: dict[str, "dt.datetime"] = {}
+PAGE_SIZE = 100
+
+
+def alarm_window_start(fetched_until, now, lookback, catchup):
+    floor = now - catchup
+    start = (floor if fetched_until is None else fetched_until) - lookback
+    return floor if start < floor else start
+
+
+def poll_alarm_pages(tenant_id: int, kind: str, frm, to, device_ids: list[int]) -> bool:
+    """Fetch every page of the window (each page is stored by the search). False = not fully fetched from the vendor."""
+    from ..modules import alarms
+    s = get_settings()
+    for page in range(1, s.polling_max_alarm_pages + 1):
+        res = alarms.poll_search(tenant_id, kind, frm, to, device_ids, page, PAGE_SIZE)
+        if res.info.source != "VENDOR":
+            log.warning("%s alarm poll for tenant %s got no vendor data (page %s, %s); retrying next run", kind,
+                        tenant_id, page, res.info.fallback_reason)
+            return False
+        if page * PAGE_SIZE >= (res.total or 0):
+            return True
+    log.warning("%s alarm poll for tenant %s stopped after %s pages; raise polling_max_alarm_pages", kind, tenant_id,
+                s.polling_max_alarm_pages)
+    return True
+
+
+def poll_alarms() -> None:
+    from ..common import times
+    from ..modules import alarms, devices_repo
+    request_id_var.set("poll-alarms")
+    s = get_settings()
+    lookback, catchup = s.td("polling_alarm_lookback"), s.td("polling_alarm_catchup")
+    to = times.now()
+    for tenant_id in tenants_with_vendor():
+        try:
+            with db.read_only() as c:
+                ids = [d["id"] for d in devices_repo.linked(devices_repo.find_all_active(c, tenant_id))]
+        except Exception as e:
+            log.warning("Alarm poll could not list devices for tenant %s: %s", tenant_id, e)
+            continue
+        for kind in (alarms.AI, alarms.ROUTINE):
+            key = f"{tenant_id}:{kind}"
+            frm = alarm_window_start(_alarms_fetched_until.get(key), to, lookback, catchup)
+            complete = True
+            for i in range(0, len(ids), s.vendor_max_query_devices):
+                batch = ids[i:i + s.vendor_max_query_devices]
+                try:
+                    complete &= poll_alarm_pages(tenant_id, kind, frm, to, batch)
+                except Exception as e:
+                    complete = False
+                    log.warning("%s alarm poll failed for tenant %s (%s .. %s), retried next run: %s", kind, tenant_id,
+                                frm, to, e)
+            if complete:
+                _alarms_fetched_until[key] = to
+
+
 class Pollers:
     """One daemon thread per job so a slow job never delays another (Spring used a 5-thread scheduler)."""
 
@@ -52,7 +110,8 @@ class Pollers:
 
     def start(self) -> None:
         s = get_settings()
-        jobs = [("realtime", s.td("polling_realtime_interval").total_seconds(), poll_realtime)]
+        jobs = [("realtime", s.td("polling_realtime_interval").total_seconds(), poll_realtime),
+                ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms)]
         for name, interval, fn in jobs:
             t = threading.Thread(target=self._loop, args=(name, interval, fn), name=f"poll-{name}", daemon=True)
             t.start()

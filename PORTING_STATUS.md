@@ -11,7 +11,8 @@
 | Track playback (3.2) | monitor/TrackService | ⏳ next |
 | Groups (create/list/fallback tested); devices, transfer, asset tree, renewals (written, NOT yet tested) | asset/* | 🟡 |
 | Vendor users | vendoruser/* | 🟡 written, not tested |
-| Alarms (5.1/5.4/5.8) + alarm poller + alerts | alarm/*, alert/* | ⏳ |
+| Alarms (AI + routine + recent), alarm poller, new-alarm notifications | alarm/*, polling | ✅ done (AI path + poller tested; routine paths share code, not separately tested) |
+| Alerts: search, ranking, workflow, 5-step flow, event markers | alert/* | ✅ done, tested |
 | Reference data + static status catalog | reference/* | ✅ done, tested |
 | Users / roles / permissions / menus admin, tenants (platform) | user/*, role/*, menu/*, platform/* | ⏳ |
 | Trips + trip builder | trip/* | ⏳ |

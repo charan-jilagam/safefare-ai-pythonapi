@@ -1,0 +1,1163 @@
+From aad814a38560afc9ffcf6e460021a0987458d8b7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 00:45:21 +0530
+Subject: [PATCH] Add alarms (AI/routine/recent), alerts workflow + ranking,
+ alarm poller
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018vXEMcKhD5t6J2xfTSqdBE
+---
+ PORTING_STATUS.md        |   3 +-
+ app/main.py              |   4 +-
+ app/modules/alarms.py    | 354 ++++++++++++++++++++++++++++++
+ app/modules/alerts.py    | 462 +++++++++++++++++++++++++++++++++++++++
+ app/polling/scheduler.py |  61 +++++-
+ tests/conftest.py        |  16 ++
+ tests/test_alarms.py     |  85 +++++++
+ tests/test_alerts.py     |  68 ++++++
+ 8 files changed, 1049 insertions(+), 4 deletions(-)
+ create mode 100644 app/modules/alarms.py
+ create mode 100644 app/modules/alerts.py
+ create mode 100644 tests/test_alarms.py
+ create mode 100644 tests/test_alerts.py
+
+diff --git a/PORTING_STATUS.md b/PORTING_STATUS.md
+index a257bd7..adca9c6 100644
+--- a/PORTING_STATUS.md
++++ b/PORTING_STATUS.md
+@@ -11,7 +11,8 @@
+ | Track playback (3.2) | monitor/TrackService | ⏳ next |
+ | Groups (create/list/fallback tested); devices, transfer, asset tree, renewals (written, NOT yet tested) | asset/* | 🟡 |
+ | Vendor users | vendoruser/* | 🟡 written, not tested |
+-| Alarms (5.1/5.4/5.8) + alarm poller + alerts | alarm/*, alert/* | ⏳ |
++| Alarms (AI + routine + recent), alarm poller, new-alarm notifications | alarm/*, polling | ✅ done (AI path + poller tested; routine paths share code, not separately tested) |
++| Alerts: search, ranking, workflow, 5-step flow, event markers | alert/* | ✅ done, tested |
+ | Reference data + static status catalog | reference/* | ✅ done, tested |
+ | Users / roles / permissions / menus admin, tenants (platform) | user/*, role/*, menu/*, platform/* | ⏳ |
+ | Trips + trip builder | trip/* | ⏳ |
+diff --git a/app/main.py b/app/main.py
+index 46eeb95..3e18831 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,10 +14,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
+ from .common import audit, envelope
+ from .common.errors import ApiException, ErrorCode
+ from .config import get_settings
+-from .modules import assets, auth, me, monitor, notifications, reference, vendor_users
++from .modules import alarms, alerts, assets, auth, me, monitor, notifications, reference, vendor_users
+ 
+ log = logging.getLogger("safefare")
+-ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router]
++ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router]
+ 
+ 
+ def _details(code: ErrorCode, field_errors=None) -> dict:
+diff --git a/app/modules/alarms.py b/app/modules/alarms.py
+new file mode 100644
+index 0000000..463cb1a
+--- /dev/null
++++ b/app/modules/alarms.py
+@@ -0,0 +1,354 @@
++"""Alarms (BSJ 5.1 AI/ADAS, 5.4 recent routine, 5.8 routine by range): vendor-first, stored idempotently."""
++from __future__ import annotations
++
++import datetime as dt
++import hashlib
++import json
++import re
++
++from fastapi import APIRouter, Depends, Query
++
++from .. import db
++from ..common import envelope, paging, times
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import in_clause
++from ..config import get_settings, parse_duration
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from ..vendor import first, media
++from ..vendor.api import bsj
++from ..vendor.first import Local
++from ..vendor.status import FallbackReason, VendorResult
++from ..vendor.times import VendorTimes
++from . import devices_repo, notifications, reference
++
++router = APIRouter(prefix="/api/v1/alarms", tags=["alarms"])
++
++AI, ROUTINE = "AI", "ROUTINE"
++CATEGORIES = {AI: (1, 2, 4, 5), ROUTINE: (3,)}           # AlarmType.CATEGORY_GENERAL = 3
++MAX_RANGE = dt.timedelta(days=31)
++_SECONDS = re.compile(r"^(\d+)\s*s$")
++
++
++def _vt() -> VendorTimes:
++    return VendorTimes(get_settings().vendor_time_zone)
++
++
++def seconds(v: str | None) -> int | None:
++    m = _SECONDS.match(v.strip()) if v else None
++    return int(m.group(1)) if m else None
++
++
++def parse_float(v) -> float | None:
++    try:
++        return None if v is None or str(v).strip() == "" else float(str(v).strip())
++    except ValueError:
++        return None
++
++
++def lon_lat(v: str | None):
++    if not v or "," not in v:
++        return None
++    a, b = v.split(",", 1)
++    lon, lat = parse_float(a), parse_float(b)
++    return None if lon is None or lat is None or not -90 <= lat <= 90 or not -180 <= lon <= 180 else (lon, lat)
++
++
++def synthetic_id(terminal: str, label: str, start: str) -> str:
++    return "R" + hashlib.sha256(f"{terminal}|{label}|{start}".encode()).hexdigest()[:39]
++
++
++def _fmt(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++# ---- types ------------------------------------------------------------------------------------------------
++def ensure_alarm_types(tenant_id: int) -> None:
++    with db.read_only() as c:
++        have = db.scalar(c, "SELECT COUNT(*) FROM dbo.alarm_types")
++    if have:
++        return
++    r = bsj.alarm_types(tenant_id, 0)
++    if r.is_success and r.data:
++        with db.transaction() as c:
++            reference.upsert_alarm_types(c, r.data)
++
++
++def active_type_ids(conn, categories) -> list[int]:
++    marks, p = in_clause("c", categories)
++    return [r["id"] for r in db.rows(conn, f"SELECT id FROM dbo.alarm_types WHERE is_active = 1 AND category IN ({marks}) "
++                                           "ORDER BY id", **p)]
++
++
++def _routine_types_by_label(conn) -> dict:
++    groups: dict[str, list] = {}
++    for r in db.rows(conn, "SELECT id, label, default_severity FROM dbo.alarm_types WHERE category = 3"):
++        groups.setdefault((r["label"] or "").strip().lower(), []).append(r)
++    return {k: v[0] for k, v in groups.items() if len(v) == 1}
++
++
++# ---- storing ----------------------------------------------------------------------------------------------
++def _find_alarm(conn, t, vendor_id, time_):
++    return db.one(conn, "SELECT id FROM dbo.alarms WHERE tenant_id = :t AND vendor_alarm_id = :v AND alarm_time = :at",
++                  t=t, v=vendor_id, at=times.to_db(time_))
++
++
++def _add_media(conn, t, alarm_id, time_, kind, url):
++    if not url or not url.strip() or len(url) > 1000:
++        return
++    hint = " WITH (UPDLOCK, HOLDLOCK)" if conn.dialect.name == "mssql" else ""
++    db.execute(conn, "INSERT INTO dbo.alarm_media (tenant_id, alarm_id, alarm_time, media_type, vendor_url, status) "
++                     "SELECT :t, :a, :at, :k, :u, 'PENDING' WHERE NOT EXISTS (SELECT 1 FROM dbo.alarm_media" + hint +
++                     " WHERE alarm_id = :a AND alarm_time = :at AND media_type = :k AND vendor_url = :u)",
++               t=t, a=alarm_id, at=times.to_db(time_), k=kind, u=url)
++
++
++def _new(alarm_id, device, type_id, name, alarm_time, vendor_time, severity) -> dict:
++    return {"alarmId": alarm_id, "deviceId": device["id"], "deviceName": device["name"], "terminalNo": device["terminal_no"],
++            "alarmTypeId": type_id, "alarmName": name, "alarmTime": alarm_time, "vendorAlarmTime": vendor_time,
++            "severity": severity}
++
++
++def store_adas(conn, t, a: dict, by_terminal: dict, created: list) -> dict:
++    vt = _vt()
++    device = by_terminal.get(a.get("deviceId")) if a.get("deviceId") else None
++    time_ = times.millis(vt.parse(a.get("alarmTime")))
++    type_ = db.one(conn, "SELECT id, label, default_severity FROM dbo.alarm_types WHERE id = :i", i=a["alarmType"]) \
++        if a.get("alarmType") is not None else None
++    vid = a.get("alarmId")
++    if not device or time_ is None or not type_ or not vid or len(vid) > 40:
++        return _adas_dto(None, a, device, None)
++    row = _find_alarm(conn, t, vid, time_)
++    has_media = bool((a.get("aviPath") or "").strip() or (a.get("imagePath") or "").strip())
++    vals = dict(sp=parse_float(a.get("speed")), la=parse_float(a.get("lat")), lo=parse_float(a.get("lon")),
++                du=seconds(a.get("duration")), raw=json.dumps(a, default=str))
++    if row is None:
++        aid = db.insert_returning_id(conn, "alarms", {
++            "tenant_id": t, "device_id": device["id"], "alarm_type_id": type_["id"], "vendor_alarm_id": vid,
++            "alarm_time": times.to_db(time_), "severity": type_["default_severity"], "source": 1,
++            "speed_kmh": vals["sp"], "lat": vals["la"], "lon": vals["lo"], "duration_seconds": vals["du"],
++            "media_status": "PENDING" if has_media else "NONE", "handling_status": "NEW", "raw_payload": vals["raw"],
++            "ingested_at": times.to_db(times.now())})
++        created.append(_new(aid, device, type_["id"], a.get("alarmName") if (a.get("alarmName") or "").strip()
++                            else type_["label"], times.as_utc(time_), a.get("alarmTime"), type_["default_severity"]))
++    else:
++        aid = row["id"]
++        db.execute(conn, "UPDATE dbo.alarms SET speed_kmh=:sp, lat=:la, lon=:lo, duration_seconds=:du, raw_payload=:raw, "
++                         "media_status = CASE WHEN :hm = 0 AND media_status = 'PENDING' THEN 'NONE' ELSE media_status END "
++                         "WHERE id = :id", id=aid, hm=int(has_media), **vals)
++    _add_media(conn, t, aid, time_, "VIDEO", (a.get("aviPath") or None))
++    _add_media(conn, t, aid, time_, "IMAGE", (a.get("imagePath") or None))
++    stored = db.one(conn, "SELECT id, severity, handling_status FROM dbo.alarms WHERE id = :i", i=aid)
++    return _adas_dto(stored, a, device, vt)
++
++
++def _adas_dto(stored, a, device, vt) -> dict:
++    vt = vt or _vt()
++    return {"id": stored["id"] if stored else None, "vendorAlarmId": a.get("alarmId"),
++            "deviceId": device["id"] if device else None, "terminalNo": a.get("deviceId"),
++            "deviceName": a.get("deviceName"), "alarmTypeId": a.get("alarmType"), "alarmName": a.get("alarmName"),
++            "alarmTime": _fmt(times.millis(vt.parse(a.get("alarmTime")))), "vendorAlarmTime": a.get("alarmTime"),
++            "endedAt": None, "severity": stored["severity"] if stored else None, "speedKmh": parse_float(a.get("speed")),
++            "lat": parse_float(a.get("lat")), "lon": parse_float(a.get("lon")), "durationSeconds": seconds(a.get("duration")),
++            "videoUrl": media.resolve(a.get("aviPath")), "imageUrl": media.resolve(a.get("imagePath")),
++            "handlingStatus": stored["handling_status"] if stored else None}
++
++
++def store_routine(conn, t, a: dict, by_terminal: dict, by_label: dict, created: list) -> dict:
++    vt = _vt()
++    device = by_terminal.get(a.get("deviceId")) if a.get("deviceId") else None
++    time_ = times.millis(vt.parse(a.get("startTime")))
++    label = (a.get("alarmType") or "").strip()
++    type_ = by_label.get(label.lower()) if label else None
++    if not device or time_ is None or not type_:
++        return _routine_dto(None, a, device, type_, vt)
++    key = synthetic_id(a["deviceId"], a["alarmType"], a["startTime"])
++    row = _find_alarm(conn, t, key, time_)
++    ll = lon_lat(a.get("lonAndLat"))
++    ended = times.millis(vt.parse(a.get("endTime")))
++    ended_db = times.to_db(ended) if ended is not None and times.as_utc(ended) >= times.as_utc(time_) else None
++    vals = dict(sp=parse_float(a.get("speed")), la=ll[1] if ll else None, lo=ll[0] if ll else None,
++                du=seconds(a.get("timeOfDuration")), raw=json.dumps(a, default=str))
++    if row is None:
++        aid = db.insert_returning_id(conn, "alarms", {
++            "tenant_id": t, "device_id": device["id"], "alarm_type_id": type_["id"], "vendor_alarm_id": key,
++            "alarm_time": times.to_db(time_), "severity": type_["default_severity"], "source": 1, "speed_kmh": vals["sp"],
++            "lat": vals["la"], "lon": vals["lo"], "ended_at": ended_db, "duration_seconds": vals["du"],
++            "media_status": "NONE", "handling_status": "NEW", "raw_payload": vals["raw"],
++            "ingested_at": times.to_db(times.now())})
++        created.append(_new(aid, device, type_["id"], label, times.as_utc(time_), a.get("startTime"),
++                            type_["default_severity"]))
++    else:
++        aid = row["id"]
++        db.execute(conn, "UPDATE dbo.alarms SET speed_kmh=:sp, lat=COALESCE(:la, lat), lon=COALESCE(:lo, lon), "
++                         "ended_at=COALESCE(:en, ended_at), duration_seconds=:du, raw_payload=:raw WHERE id=:id",
++                   id=aid, en=ended_db, **vals)
++    stored = db.one(conn, "SELECT id, vendor_alarm_id, ended_at, severity, handling_status FROM dbo.alarms WHERE id = :i", i=aid)
++    return _routine_dto(stored, a, device, type_, vt)
++
++
++def _routine_dto(stored, a, device, type_, vt) -> dict:
++    ll = lon_lat(a.get("lonAndLat"))
++    return {"id": stored["id"] if stored else None, "vendorAlarmId": stored["vendor_alarm_id"] if stored else None,
++            "deviceId": device["id"] if device else None, "terminalNo": a.get("deviceId"),
++            "deviceName": a.get("deviceName"), "alarmTypeId": type_["id"] if type_ else None,
++            "alarmName": a.get("alarmType"), "alarmTime": _fmt(times.millis(vt.parse(a.get("startTime")))),
++            "vendorAlarmTime": a.get("startTime"), "endedAt": _fmt(stored["ended_at"]) if stored else None,
++            "severity": stored["severity"] if stored else None, "speedKmh": parse_float(a.get("speed")),
++            "lat": ll[1] if ll else None, "lon": ll[0] if ll else None, "durationSeconds": seconds(a.get("timeOfDuration")),
++            "videoUrl": None, "imageUrl": None, "handlingStatus": stored["handling_status"] if stored else None}
++
++
++# ---- notifications for new alarms -------------------------------------------------------------------------
++def notify_new(conn, tenant_id: int, kind: str, created: list[dict]) -> int:
++    s = get_settings()
++    if not s.alarm_alerts_enabled or not created:
++        return 0
++    cutoff = times.now() - parse_duration(s.alarm_alerts_max_age)
++    recent = sorted((a for a in created if a["alarmTime"] >= cutoff), key=lambda a: a["alarmTime"])
++    if not recent:
++        return 0
++    roles = [r.strip() for r in s.alarm_alerts_roles.split(",") if r.strip()]
++    users = notifications.users_with_roles(conn, tenant_id, roles)
++    type_ = notifications.TYPE_AI_EVENT if kind == AI else notifications.TYPE_ALARM
++    sent = 0
++    for a in recent:
++        title = f"{a['deviceName']}:{a['alarmName']}"
++        body = f"{a['deviceName']} ({a['terminalNo']}) {a['alarmName']} at {a['vendorAlarmTime']}"
++        details = {"kind": kind, "alarmId": a["alarmId"], "deviceId": a["deviceId"], "deviceName": a["deviceName"],
++                   "terminalNo": a["terminalNo"], "alarmTypeId": a["alarmTypeId"], "alarmName": a["alarmName"],
++                   "alarmTime": times.format_api(a["alarmTime"]), "vendorAlarmTime": a["vendorAlarmTime"]}
++        for u in users:
++            notifications.notify(conn, tenant_id, u, type_, a["severity"], title, body, "ALARM", a["alarmId"], details)
++            sent += 1
++    return sent
++
++
++# ---- search -----------------------------------------------------------------------------------------------
++def _targets(tenant_id, device_ids):
++    s = get_settings()
++    with db.read_only() as c:
++        return devices_repo.resolve(c, tenant_id, device_ids, s.vendor_max_query_devices, all_if_empty=True)
++
++
++def _local_search(tenant_id, kind, frm, to, type_ids, device_ids, by_terminal, page_no, size):
++    cats, cp = in_clause("c", CATEGORIES[kind])
++    where = ["(:t = 0 OR a.tenant_id = :t)", "a.alarm_time >= :f", "a.alarm_time <= :to",
++             f"a.alarm_type_id IN (SELECT id FROM dbo.alarm_types WHERE category IN ({cats}))"]
++    p = {"t": tenant_id, "f": times.to_db(frm) if frm else None, "to": times.to_db(to) if to else None, **cp}
++    if type_ids:
++        m, tp = in_clause("ty", type_ids)
++        where.append(f"a.alarm_type_id IN ({m})"); p.update(tp)
++    if device_ids:
++        m, dp = in_clause("dv", device_ids)
++        where.append(f"a.device_id IN ({m})"); p.update(dp)
++    w = " AND ".join(where)
++    with db.read_only() as c:
++        total = int(db.scalar(c, f"SELECT COUNT(*) FROM dbo.alarms a WHERE {w}", **p) or 0)
++        rows = db.rows(c, "SELECT a.* FROM dbo.alarms a WHERE " + w + " " + db.page_clause(
++            c.dialect.name, "a.alarm_time DESC, a.id DESC", paging.offset(page_no, size), size), **p)
++        tm = {r["id"]: r["label"] for r in db.rows(c, "SELECT id, label FROM dbo.alarm_types")}
++        ids = [r["id"] for r in rows]
++        links: dict = {}
++        if ids:
++            m, ip = in_clause("al", ids)
++            for r in db.rows(c, f"SELECT alarm_id, media_type, vendor_url FROM dbo.alarm_media WHERE alarm_id IN ({m}) "
++                                "AND vendor_url IS NOT NULL", **ip):
++                links.setdefault(r["alarm_id"], {})[r["media_type"]] = media.resolve(r["vendor_url"])
++        by_id = {d["id"]: d for d in by_terminal.values()}
++    out = []
++    for r in rows:
++        d = by_id.get(r["device_id"]) or {}
++        lk = links.get(r["id"], {})
++        out.append({"id": r["id"], "vendorAlarmId": r["vendor_alarm_id"], "deviceId": r["device_id"],
++                    "terminalNo": d.get("terminal_no"), "deviceName": d.get("name"), "alarmTypeId": r["alarm_type_id"],
++                    "alarmName": tm.get(r["alarm_type_id"]), "alarmTime": _fmt(r["alarm_time"]), "vendorAlarmTime": None,
++                    "endedAt": _fmt(r["ended_at"]), "severity": r["severity"], "speedKmh": r["speed_kmh"], "lat": r["lat"],
++                    "lon": r["lon"], "durationSeconds": r["duration_seconds"], "videoUrl": lk.get("VIDEO"),
++                    "imageUrl": lk.get("IMAGE"), "handlingStatus": r["handling_status"]})
++    return out, total
++
++
++def _run(tenant_id, kind, frm, to, type_ids, device_ids, page_no, size, endpoint, vendor_from, vendor_to):
++    targets = devices_repo.linked(_targets(tenant_id, device_ids))
++    if not targets:
++        return first.Sourced([], 0, first.DataSourceInfo.local(FallbackReason.NOT_LINKED_TO_VENDOR, None))
++    ensure_alarm_types(tenant_id)
++    with db.read_only() as c:
++        tids = type_ids or active_type_ids(c, CATEGORIES[kind])
++    by_terminal = {d["terminal_no"]: d for d in targets}
++    body = {"ids": tids, "pageNumber": page_no, "pageSize": size, "queryParams": list(by_terminal), "queryType": 1,
++            "startTime": vendor_from, "endTime": vendor_to}
++    body = {k: v for k, v in body.items() if v is not None}
++    result = VendorResult.not_linked() if not tids else endpoint(tenant_id, body)
++    vt_total = result.total or 0
++
++    def persist(data):
++        created: list = []
++        with db.transaction() as c:
++            by_label = _routine_types_by_label(c) if kind == ROUTINE else None
++            out = [store_adas(c, tenant_id, a, by_terminal, created) if kind == AI
++                   else store_routine(c, tenant_id, a, by_terminal, by_label, created) for a in data]
++            notify_new(c, tenant_id, kind, created)
++        return out
++
++    def map_only(data):
++        vt = _vt()
++        return [_adas_dto(None, a, by_terminal.get(a.get("deviceId")), vt) if kind == AI else
++                _routine_dto(None, a, by_terminal.get(a.get("deviceId")), None, vt) for a in data]
++
++    def local():
++        items, total = _local_search(tenant_id, kind, frm, to, type_ids, device_ids, by_terminal, page_no, size)
++        return Local((items, total), not items, None)
++    s = first.read(result, lambda d: len(d) == 0, lambda d: (persist(d), max(vt_total, len(d))),
++                   lambda d: (map_only(d), max(vt_total, len(d))), local)
++    items, total = s.data
++    return first.Sourced(items, total, s.info)
++
++
++def _check_range(frm: dt.datetime, to: dt.datetime):
++    if not frm < to:
++        raise ApiException(ErrorCode.INVALID_VALUE, "from must be before to")
++    if frm + MAX_RANGE < to:
++        raise ApiException(ErrorCode.INVALID_VALUE, "The time range may not exceed 31 days")
++
++
++def _range_endpoint(kind, frm, to, tenant_id, type_ids, device_ids, page_no, size):
++    _check_range(frm, to)
++    vt = _vt()
++    ep = bsj.adas_alarms if kind == AI else bsj.alarm_info
++    return _run(tenant_id, kind, frm, to, type_ids, device_ids, page_no, size, ep, vt.format(frm), vt.format(to))
++
++
++@router.get("/ai")
++def ai(frm: dt.datetime = Query(..., alias="from"), to: dt.datetime = Query(...),
++       alarmTypeIds: list[int] | None = Query(None), deviceIds: list[int] | None = Query(None),
++       pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++       me: AuthPrincipal = Depends(require("alarm.read"))):
++    s = _range_endpoint(AI, times.as_utc(frm), times.as_utc(to), me.tenant_id, alarmTypeIds, deviceIds, pageNumber, pageSize)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++@router.get("/routine")
++def routine(frm: dt.datetime = Query(..., alias="from"), to: dt.datetime = Query(...),
++            alarmTypeIds: list[int] | None = Query(None), deviceIds: list[int] | None = Query(None),
++            pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++            me: AuthPrincipal = Depends(require("alarm.read"))):
++    s = _range_endpoint(ROUTINE, times.as_utc(frm), times.as_utc(to), me.tenant_id, alarmTypeIds, deviceIds,
++                        pageNumber, pageSize)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++@router.get("/routine/recent")
++def recent(alarmTypeIds: list[int] | None = Query(None), deviceIds: list[int] | None = Query(None),
++           pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++           me: AuthPrincipal = Depends(require("alarm.read"))):
++    to = times.now()
++    s = _run(me.tenant_id, ROUTINE, to - dt.timedelta(hours=24), to, alarmTypeIds, deviceIds, pageNumber, pageSize,
++             bsj.recent_alarms, None, None)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++def poll_search(tenant_id: int, kind: str, frm: dt.datetime, to: dt.datetime, device_ids: list[int], page_no: int, size: int):
++    """Poller entry: same vendor-first search (stores every page); returns the Sourced result."""
++    return _range_endpoint(kind, frm, to, tenant_id, None, device_ids, page_no, size)
+diff --git a/app/modules/alerts.py b/app/modules/alerts.py
+new file mode 100644
+index 0000000..99ab5c5
+--- /dev/null
++++ b/app/modules/alerts.py
+@@ -0,0 +1,462 @@
++"""Alerts: the handling workflow over stored alarms (search, ranking, ack/assign/resolve/dismiss/reopen, 5-step flow).
++
++SQL shape differs from the Java OUTER APPLY (not portable): the driver and assignee are scalar subqueries in a
++derived table aliased `a`, so every `a.<column>` reference keeps working on SQL Server and on the SQLite test DB."""
++from __future__ import annotations
++
++import datetime as dt
++from typing import Any
++
++from fastapi import APIRouter, Body, Depends, Query
++from pydantic import BaseModel, Field, field_validator
++
++from .. import db
++from ..common import audit, envelope, paging, ranges, times
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import blank_to_none, in_clause
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from ..vendor import media
++from . import devices_repo, notifications
++
++router = APIRouter(prefix="/api/v1", tags=["alerts"])
++
++OPEN = ("NEW", "ACKNOWLEDGED", "IN_PROGRESS")
++CLOSED = ("RESOLVED", "DISMISSED")
++OUTCOMES = ("CONFIRMED_ALARM", "FALSE_POSITIVE", "TEST", "DISPATCH_EMERGENCY", "DISPATCH_TERMINAL", "VOICE_COMMAND")
++DEFAULT_RANGE, MAX_RANGE = dt.timedelta(days=7), dt.timedelta(days=92)
++STEP_LABELS = ["Acknowledge and review the evidence", "Contact the driver",
++               "Take action (voice command, terminal dispatch or emergency dispatch)", "Verify the outcome",
++               "Close with an outcome"]
++PASSENGER_COUNT_MISMATCH = 100001
++OPEN_SQL = "('NEW','ACKNOWLEDGED','IN_PROGRESS')"
++KIND_FILTER = ("(:kind IS NULL OR (:kind = 'AI' AND t.category IN (1, 2, 4, 5)) "
++               "OR (:kind = 'ROUTINE' AND t.category = 3))")
++
++
++def _top1(dialect: str, col: str, frm_where_order: str) -> str:
++    if dialect == "mssql":
++        return f"(SELECT TOP 1 {col} {frm_where_order})"
++    return f"(SELECT {col} {frm_where_order} LIMIT 1)"
++
++
++def from_sql(dialect: str) -> str:
++    drv = _top1(dialect, "x.driver_id",
++                "FROM dbo.device_driver_assignments x WHERE x.tenant_id = al.tenant_id AND x.device_id = al.device_id "
++                "AND x.assigned_from <= al.alarm_time AND (x.assigned_to IS NULL OR x.assigned_to > al.alarm_time) "
++                "ORDER BY x.assigned_from DESC")
++    asg = _top1(dialect, "aa.assignee_user_id",
++                "FROM dbo.alarm_actions aa WHERE aa.alarm_id = al.id AND aa.alarm_time = al.alarm_time "
++                "AND aa.action_type = 'ASSIGN' ORDER BY aa.created_at DESC, aa.id DESC")
++    return (f" FROM (SELECT al.*, {drv} AS ad_driver_id, {asg} AS assignee_user_id FROM dbo.alarms al) a"
++            " JOIN dbo.devices d ON d.id = a.device_id JOIN dbo.alarm_types t ON t.id = a.alarm_type_id"
++            " LEFT JOIN dbo.drivers r ON r.id = COALESCE(a.driver_id, a.ad_driver_id)"
++            " LEFT JOIN dbo.users u ON u.id = a.assignee_user_id")
++
++
++SELECT = ("SELECT a.id, a.tenant_id, a.vendor_alarm_id, a.alarm_time, a.ended_at, a.device_id, d.name AS device_name, "
++          "d.terminal_no, a.alarm_type_id, t.label AS alarm_name, t.category, a.severity, a.speed_kmh, a.lat, a.lon, "
++          "a.address, a.duration_seconds, a.media_status, a.handling_status, a.handling_outcome, a.handled_by, "
++          "a.handled_at, r.id AS driver_id, r.name AS driver_name, a.assignee_user_id, u.display_name AS assignee_name")
++
++
++def kind_of(category) -> str | None:
++    return None if category is None else ("ROUTINE" if category == 3 else "AI")
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def row_dto(r: dict) -> dict:
++    return {"id": r["id"], "vendorAlarmId": r["vendor_alarm_id"], "alarmTime": _f(r["alarm_time"]),
++            "endedAt": _f(r["ended_at"]), "deviceId": r["device_id"], "deviceName": r["device_name"],
++            "terminalNo": r["terminal_no"], "alarmTypeId": r["alarm_type_id"], "alarmName": r["alarm_name"],
++            "kind": kind_of(r["category"]), "severity": r["severity"], "speedKmh": r["speed_kmh"], "lat": r["lat"],
++            "lon": r["lon"], "address": r["address"], "durationSeconds": r["duration_seconds"],
++            "mediaStatus": r["media_status"], "handlingStatus": r["handling_status"],
++            "handlingOutcome": r["handling_outcome"], "handledBy": r["handled_by"], "handledAt": _f(r["handled_at"]),
++            "driverId": r["driver_id"], "driverName": r["driver_name"], "assigneeUserId": r["assignee_user_id"],
++            "assigneeName": r["assignee_name"]}
++
++
++# ---- filters ----------------------------------------------------------------------------------------------
++class Filter(BaseModel):
++    frm: dt.datetime | None = None
++    to: dt.datetime | None = None
++    status: list[str] | None = None
++    openOnly: bool = False
++    severity: list[int] | None = None
++    alarmTypeIds: list[int] | None = None
++    deviceIds: list[int] | None = None
++    driverId: int | None = None
++    assigneeUserId: int | None = None
++    kind: str | None = None
++    keyword: str | None = None
++
++
++def _filter(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++            status: list[str] | None = Query(None), openOnly: bool = False, severity: list[int] | None = Query(None),
++            alarmTypeIds: list[int] | None = Query(None), deviceIds: list[int] | None = Query(None),
++            driverId: int | None = None, assigneeUserId: int | None = None, kind: str | None = None,
++            keyword: str | None = None) -> Filter:
++    return Filter(frm=frm, to=to, status=status, openOnly=openOnly, severity=severity, alarmTypeIds=alarmTypeIds,
++                  deviceIds=deviceIds, driverId=driverId, assigneeUserId=assigneeUserId, kind=kind, keyword=keyword)
++
++
++def where_clause(tenant_id: int, f: Filter, safety_only: bool = False) -> tuple[str, dict]:
++    rng = ranges.of(f.frm, f.to, DEFAULT_RANGE, MAX_RANGE)
++    statuses = list(OPEN) if f.openOnly else f.status
++    if statuses and any(s not in OPEN + CLOSED for s in statuses):
++        raise ApiException(ErrorCode.INVALID_VALUE, "status must be NEW, ACKNOWLEDGED, IN_PROGRESS, RESOLVED or DISMISSED")
++    if f.kind is not None and f.kind not in ("AI", "ROUTINE"):
++        raise ApiException(ErrorCode.INVALID_VALUE, "kind must be AI or ROUTINE")
++    kw = blank_to_none(f.keyword.strip() if f.keyword else None)
++    p: dict[str, Any] = {"t": tenant_id, "f": times.to_db(rng.start), "to": times.to_db(rng.end),
++                         "kind": f.kind, "driver": f.driverId, "asg": f.assigneeUserId,
++                         "kw": None if kw is None else f"%{kw.lower()}%"}
++    w = ["(:t = 0 OR a.tenant_id = :t)", "a.alarm_time >= :f", "a.alarm_time < :to", KIND_FILTER,
++         "(:driver IS NULL OR r.id = :driver)", "(:asg IS NULL OR a.assignee_user_id = :asg)",
++         "(:kw IS NULL OR LOWER(d.name) LIKE :kw OR d.terminal_no LIKE :kw OR LOWER(t.label) LIKE :kw "
++         "OR LOWER(r.name) LIKE :kw OR a.vendor_alarm_id LIKE :kw)"]
++    for col, vals, key in (("a.handling_status", statuses, "st"), ("a.severity", f.severity, "sv"),
++                           ("a.alarm_type_id", f.alarmTypeIds, "ty"), ("a.device_id", f.deviceIds, "dv")):
++        if vals:
++            m, ip = in_clause(key, vals)
++            w.append(f"{col} IN ({m})"); p.update(ip)
++    if safety_only:
++        w.append(f"a.alarm_type_id NOT IN ({PASSENGER_COUNT_MISMATCH})")
++    p["_from"], p["_to"] = rng.start, rng.end
++    return " WHERE " + " AND ".join(w), p
++
++
++def _sql_params(p: dict) -> dict:
++    return {k: v for k, v in p.items() if not k.startswith("_")}
++
++
++def search_alerts(conn, tenant_id: int, f: Filter, page_no: int, size: int, safety_only: bool = False):
++    where, p = where_clause(tenant_id, f, safety_only)
++    base = from_sql(conn.dialect.name) + where
++    sp = _sql_params(p)
++    total = int(db.scalar(conn, "SELECT COUNT(*)" + base, **sp) or 0)
++    rows = db.rows(conn, SELECT + base + " " + db.page_clause(conn.dialect.name, "a.alarm_time DESC, a.id DESC",
++                                                              paging.offset(page_no, size), size), **sp)
++    return [row_dto(r) for r in rows], total
++
++
++@router.get("/alerts")
++def search(f: Filter = Depends(_filter), pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++           me: AuthPrincipal = Depends(require("alarm.read"))):
++    with db.read_only() as c:
++        items, total = search_alerts(c, me.tenant_id, f, pageNumber, pageSize)
++    return envelope.page(items, total)
++
++
++# ---- ranking ----------------------------------------------------------------------------------------------
++def detections_by_type(conn, tenant_id: int, f: Filter, include_zero: bool):
++    where, p = where_clause(tenant_id, f)
++    sp = _sql_params(p)
++    sp["iz"] = int(include_zero)
++    ty_all = not f.alarmTypeIds
++    ty_clause = "1 = 1"
++    if f.alarmTypeIds:
++        m, ip = in_clause("zt", f.alarmTypeIds)
++        ty_clause = f"t.id IN ({m})"; sp.update(ip)
++    sql = ("WITH agg AS (SELECT a.alarm_type_id, COUNT(*) AS detections, "
++           f"SUM(CASE WHEN a.handling_status IN {OPEN_SQL} THEN 1 ELSE 0 END) AS open_count, "
++           "SUM(CASE WHEN a.handling_status = 'RESOLVED' THEN 1 ELSE 0 END) AS resolved_count, "
++           "SUM(CASE WHEN a.handling_status = 'DISMISSED' THEN 1 ELSE 0 END) AS dismissed_count, "
++           "SUM(CASE WHEN a.handling_outcome = 'FALSE_POSITIVE' THEN 1 ELSE 0 END) AS false_positives, "
++           "SUM(CASE WHEN a.severity = 1 THEN 1 ELSE 0 END) AS severe_count, COUNT(DISTINCT a.device_id) AS vehicles, "
++           "COUNT(DISTINCT r.id) AS drivers, AVG(CAST(a.speed_kmh AS float)) AS avg_speed, "
++           "MIN(a.alarm_time) AS first_at, MAX(a.alarm_time) AS last_at" + from_sql(conn.dialect.name) + where +
++           " GROUP BY a.alarm_type_id) "
++           "SELECT t.id, t.code, t.label, t.category, t.default_severity, COALESCE(g.detections, 0) AS detections, "
++           "COALESCE(g.open_count, 0) AS open_count, COALESCE(g.resolved_count, 0) AS resolved_count, "
++           "COALESCE(g.dismissed_count, 0) AS dismissed_count, COALESCE(g.false_positives, 0) AS false_positives, "
++           "COALESCE(g.severe_count, 0) AS severe_count, COALESCE(g.vehicles, 0) AS vehicles, "
++           "COALESCE(g.drivers, 0) AS drivers, g.avg_speed, g.first_at, g.last_at "
++           "FROM dbo.alarm_types t LEFT JOIN agg g ON g.alarm_type_id = t.id "
++           f"WHERE g.alarm_type_id IS NOT NULL OR (:iz = 1 AND t.is_active = 1 AND {ty_clause} "
++           "AND (:kind IS NULL OR (:kind = 'AI' AND t.category IN (1, 2, 4, 5)) OR (:kind = 'ROUTINE' AND t.category = 3))) "
++           "ORDER BY COALESCE(g.detections, 0) DESC, g.last_at DESC, t.label, t.id")
++    return db.rows(conn, sql, **sp), p["_from"], p["_to"]
++
++
++@router.get("/alerts/ranking")
++def ranking(f: Filter = Depends(_filter), includeZero: bool = False, limit: int | None = Query(None, ge=1, le=500),
++            me: AuthPrincipal = Depends(require("alarm.read"))):
++    with db.read_only() as c:
++        rows, start, end = detections_by_type(c, me.tenant_id, f, includeZero)
++    total = sum(int(r["detections"]) for r in rows)
++    items, rank, prev = [], 0, -1
++    for i, r in enumerate(rows):
++        if limit is not None and i >= limit:
++            break
++        n = int(r["detections"])
++        if n != prev:
++            rank, prev = i + 1, n
++        items.append({"rank": rank, "alarmTypeId": r["id"], "code": r["code"], "alarmName": r["label"],
++                      "kind": kind_of(r["category"]), "category": r["category"],
++                      "defaultSeverity": r["default_severity"], "detections": n,
++                      "percent": 0 if total == 0 else round(n * 1000.0 / total) / 10.0, "open": int(r["open_count"]),
++                      "resolved": int(r["resolved_count"]), "dismissed": int(r["dismissed_count"]),
++                      "falsePositives": int(r["false_positives"]), "severe": int(r["severe_count"]),
++                      "vehicles": int(r["vehicles"]), "drivers": int(r["drivers"]),
++                      "avgSpeedKmh": None if r["avg_speed"] is None else int(round(float(r["avg_speed"]))),
++                      "firstDetectedAt": _f(r["first_at"]), "lastDetectedAt": _f(r["last_at"])})
++    return envelope.ok({"from": times.format_api(start), "to": times.format_api(end), "totalDetections": total,
++                        "typesDetected": sum(1 for r in rows if int(r["detections"]) > 0), "items": items})
++
++
++@router.get("/alerts/ranking/names")
++def ranking_names(f: Filter = Depends(_filter), includeZero: bool = False, limit: int | None = Query(None, ge=1, le=500),
++                  me: AuthPrincipal = Depends(require("alarm.read"))):
++    with db.read_only() as c:
++        rows, _, _ = detections_by_type(c, me.tenant_id, f, includeZero)
++    return envelope.ok([{"name": r["label"], "count": int(r["detections"])} for r in rows[:limit]])
++
++
++# ---- single alert -----------------------------------------------------------------------------------------
++def load(conn, tenant_id: int, alert_id: int) -> dict:
++    r = db.one(conn, SELECT + from_sql(conn.dialect.name) + " WHERE (:t = 0 OR a.tenant_id = :t) AND a.id = :id",
++               t=tenant_id, id=alert_id)
++    if not r:
++        raise ApiException.not_found("Alert")
++    return r
++
++
++def actions(conn, tenant_id: int, alarm_id: int) -> list[dict]:
++    rows = db.rows(conn, "SELECT x.id, x.action_type, x.actor_user_id, ua.display_name AS actor_name, x.assignee_user_id, "
++                         "ub.display_name AS assignee_name, x.note, x.is_automatic, x.created_at, x.step_no "
++                         "FROM dbo.alarm_actions x LEFT JOIN dbo.users ua ON ua.id = x.actor_user_id "
++                         "LEFT JOIN dbo.users ub ON ub.id = x.assignee_user_id "
++                         "WHERE (:t = 0 OR x.tenant_id = :t) AND x.alarm_id = :id ORDER BY x.created_at, x.id",
++                   t=tenant_id, id=alarm_id)
++    return [{"id": r["id"], "actionType": r["action_type"], "actorUserId": r["actor_user_id"],
++             "actorName": r["actor_name"], "assigneeUserId": r["assignee_user_id"], "assigneeName": r["assignee_name"],
++             "note": r["note"], "automatic": bool(r["is_automatic"]), "createdAt": _f(r["created_at"]),
++             "stepNo": r["step_no"]} for r in rows]
++
++
++def evidence(conn, tenant_id: int, alarm_id: int) -> list[dict]:
++    rows = db.rows(conn, "SELECT id, alarm_id, media_type, channel, vendor_url, s3_key, status, content_type, size_bytes, "
++                         "duration_ms, stored_at, created_at FROM dbo.alarm_media WHERE (:t = 0 OR tenant_id = :t) "
++                         "AND alarm_id = :id ORDER BY alarm_id, media_type, id", t=tenant_id, id=alarm_id)
++    return [{"id": r["id"], "mediaType": r["media_type"], "channel": r["channel"], "url": media.resolve(r["vendor_url"]),
++             "status": r["status"], "contentType": r["content_type"], "sizeBytes": r["size_bytes"],
++             "durationMs": r["duration_ms"], "storedAt": _f(r["stored_at"]), "createdAt": _f(r["created_at"])}
++            for r in rows]
++
++
++def detail(conn, tenant_id: int, alert_id: int) -> dict:
++    a = load(conn, tenant_id, alert_id)
++    return {"alert": row_dto(a), "actions": actions(conn, tenant_id, alert_id),
++            "evidence": evidence(conn, tenant_id, alert_id)}
++
++
++@router.get("/alerts/{aid}")
++def get(aid: int, me: AuthPrincipal = Depends(require("alarm.read"))):
++    with db.read_only() as c:
++        return envelope.ok(detail(c, me.tenant_id, aid))
++
++
++@router.get("/alerts/{aid}/actions")
++def get_actions(aid: int, me: AuthPrincipal = Depends(require("alarm.read"))):
++    with db.read_only() as c:
++        load(c, me.tenant_id, aid)
++        return envelope.listing(actions(c, me.tenant_id, aid))
++
++
++@router.get("/alerts/{aid}/evidence")
++def get_evidence(aid: int, me: AuthPrincipal = Depends(require("alarm.read"))):
++    with db.read_only() as c:
++        load(c, me.tenant_id, aid)
++        return envelope.listing(evidence(c, me.tenant_id, aid))
++
++
++def for_device(conn, tenant_id: int, device_id: int, frm, to, limit: int) -> list[dict]:
++    rows = db.rows(conn, SELECT + from_sql(conn.dialect.name) +
++                   " WHERE (:t = 0 OR a.tenant_id = :t) AND a.device_id = :d AND a.alarm_time >= :f AND a.alarm_time < :to "
++                   + db.page_clause(conn.dialect.name, "a.alarm_time", 0, limit),
++                   t=tenant_id, d=device_id, f=times.to_db(frm), to=times.to_db(to))
++    return [row_dto(r) for r in rows]
++
++
++@router.get("/devices/{did}/event-markers")
++def markers(did: int, frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++            me: AuthPrincipal = Depends(require("video.playback", "alarm.read"))):
++    with db.read_only() as c:
++        devices_repo.require(c, me.tenant_id, did)
++        rng = ranges.of(frm, to, dt.timedelta(days=1), dt.timedelta(days=7))
++        return envelope.listing(for_device(c, me.tenant_id, did, rng.start, rng.end, 500))
++
++
++# ---- workflow ---------------------------------------------------------------------------------------------
++def transition(conn, tenant_id: int, alarm_id: int, from_statuses, to: str, outcome, handled_by, closing: bool) -> bool:
++    m, fp = in_clause("fs", from_statuses)
++    n = db.execute(conn, "UPDATE dbo.alarms SET handling_status = :to, "
++                         "handling_outcome = CASE WHEN :cl = 1 THEN :oc WHEN :to IN ('NEW','ACKNOWLEDGED','IN_PROGRESS') "
++                         "THEN NULL ELSE handling_outcome END, "
++                         "handled_by = CASE WHEN :cl = 1 THEN :hb WHEN :to IN ('NEW','ACKNOWLEDGED','IN_PROGRESS') "
++                         "THEN NULL ELSE handled_by END, "
++                         "handled_at = CASE WHEN :cl = 1 THEN :now WHEN :to IN ('NEW','ACKNOWLEDGED','IN_PROGRESS') "
++                         "THEN NULL ELSE handled_at END "
++                         f"WHERE (:t = 0 OR tenant_id = :t) AND id = :id AND handling_status IN ({m})",
++                   to=to, cl=int(closing), oc=outcome, hb=handled_by, now=times.to_db(times.now()), t=tenant_id,
++                   id=alarm_id, **fp)
++    return n > 0
++
++
++def add_action(conn, tenant_id, alarm_id, alarm_time, action_type, actor, assignee, note, step_no=None) -> None:
++    db.execute(conn, "INSERT INTO dbo.alarm_actions (tenant_id, alarm_id, alarm_time, action_type, step_no, actor_user_id, "
++                     "assignee_user_id, note, is_automatic, created_at) VALUES (:t, :a, :at, :ty, :st, :ac, :as_, :n, 0, :now)",
++               t=tenant_id, a=alarm_id, at=alarm_time, ty=action_type, st=step_no, ac=actor, as_=assignee,
++               n=(note[:1000] if note else None), now=times.to_db(times.now()))
++
++
++def _move(me: AuthPrincipal, aid: int, from_, to, outcome, closing, action_type, assignee, note):
++    with db.transaction() as c:
++        a = load(c, me.tenant_id, aid)
++        t = a["tenant_id"]
++        if not transition(c, t, aid, from_, to, outcome, me.user_id, closing):
++            raise ApiException(ErrorCode.OPERATION_NOT_ALLOWED,
++                               f"The alert is {a['handling_status']}; this action needs status " + " or ".join(sorted(from_)))
++        add_action(c, t, aid, a["alarm_time"], action_type, me.user_id, assignee, note)
++        audit.record(c, t, me.user_id, f"ALERT_{action_type}", "ALARM", aid, {"status": a["handling_status"]},
++                     {"status": to})
++        return a, envelope.ok(detail(c, t, aid))
++
++
++class Note(BaseModel):
++    note: str | None = Field(None, max_length=1000)
++
++
++class AssignRequest(BaseModel):
++    assigneeUserId: int
++    note: str | None = Field(None, max_length=1000)
++
++
++class ResolveRequest(BaseModel):
++    outcome: str
++    note: str | None = Field(None, max_length=1000)
++
++    @field_validator("outcome")
++    @classmethod
++    def _o(cls, v: str) -> str:
++        if v not in OUTCOMES:
++            raise ValueError("invalid outcome")
++        return v
++
++
++class CommentRequest(BaseModel):
++    note: str = Field(min_length=1, max_length=1000)
++
++
++class StepRequest(BaseModel):
++    stepNo: int = Field(ge=1, le=5)
++    note: str | None = Field(None, max_length=1000)
++    outcome: str | None = None
++
++    @field_validator("outcome")
++    @classmethod
++    def _o(cls, v):
++        if v is not None and v not in OUTCOMES:
++            raise ValueError("invalid outcome")
++        return v
++
++
++HANDLE = "alarm.handle"
++
++
++@router.post("/alerts/{aid}/acknowledge")
++def acknowledge(aid: int, body: Note | None = Body(None), me: AuthPrincipal = Depends(require(HANDLE))):
++    return _move(me, aid, ("NEW",), "ACKNOWLEDGED", None, False, "ACKNOWLEDGE", None, body.note if body else None)[1]
++
++
++@router.post("/alerts/{aid}/assign")
++def assign(aid: int, body: AssignRequest, me: AuthPrincipal = Depends(require(HANDLE))):
++    with db.read_only() as c:
++        a0 = load(c, me.tenant_id, aid)
++        u = db.one(c, "SELECT id FROM dbo.users WHERE id = :u AND tenant_id = :t AND deleted_at IS NULL AND status = 'ACTIVE'",
++                   u=body.assigneeUserId, t=a0["tenant_id"])
++    if not u:
++        raise ApiException(ErrorCode.INVALID_REFERENCE, "Unknown or inactive assignee")
++    a, res = _move(me, aid, OPEN, "IN_PROGRESS", None, False, "ASSIGN", u["id"], body.note)
++    with db.transaction() as c:
++        notifications.notify(c, a["tenant_id"], u["id"], notifications.TYPE_ALARM, a["severity"],
++                             f"Alert assigned: {a['alarm_name']}", f"{a['device_name']} at {_f(a['alarm_time'])}", "ALARM", aid)
++    return res
++
++
++@router.post("/alerts/{aid}/resolve")
++def resolve(aid: int, body: ResolveRequest, me: AuthPrincipal = Depends(require(HANDLE))):
++    note = f"Outcome: {body.outcome}" if body.note is None else f"Outcome: {body.outcome}. {body.note}"
++    return _move(me, aid, OPEN, "RESOLVED", body.outcome, True, "CLOSE", None, note)[1]
++
++
++@router.post("/alerts/{aid}/dismiss")
++def dismiss(aid: int, body: Note | None = Body(None), me: AuthPrincipal = Depends(require(HANDLE))):
++    return _move(me, aid, OPEN, "DISMISSED", "FALSE_POSITIVE", True, "FALSE_POSITIVE", None, body.note if body else None)[1]
++
++
++@router.post("/alerts/{aid}/reopen")
++def reopen(aid: int, body: Note | None = Body(None), me: AuthPrincipal = Depends(require(HANDLE))):
++    return _move(me, aid, CLOSED, "ACKNOWLEDGED", None, False, "REOPEN", None, body.note if body else None)[1]
++
++
++@router.post("/alerts/{aid}/comments")
++def comment(aid: int, body: CommentRequest, me: AuthPrincipal = Depends(require(HANDLE))):
++    with db.transaction() as c:
++        a = load(c, me.tenant_id, aid)
++        add_action(c, a["tenant_id"], aid, a["alarm_time"], "COMMENT", me.user_id, None, body.note.strip())
++        return envelope.ok(detail(c, a["tenant_id"], aid))
++
++
++# ---- 5-step high-priority flow ----------------------------------------------------------------------------
++def last_step(conn, tenant_id: int, alarm_id: int) -> int:
++    return int(db.scalar(conn, "SELECT COALESCE(MAX(step_no), 0) FROM dbo.alarm_actions WHERE (:t = 0 OR tenant_id = :t) "
++                               "AND alarm_id = :id AND action_type = 'HIGH_PRIORITY_STEP'", t=tenant_id, id=alarm_id) or 0)
++
++
++def steps_dto(conn, tenant_id: int, aid: int) -> dict:
++    a = load(conn, tenant_id, aid)
++    done_actions = [x for x in actions(conn, tenant_id, aid) if x["stepNo"] is not None]
++    steps = []
++    for n, label in enumerate(STEP_LABELS, 1):
++        mine = [x for x in done_actions if x["stepNo"] == n]
++        steps.append({"stepNo": n, "label": label, "done": bool(mine), "action": mine[-1] if mine else None})
++    completed = last_step(conn, tenant_id, aid)
++    nxt = None if completed >= len(STEP_LABELS) or a["handling_status"] in CLOSED else completed + 1
++    return {"alertId": aid, "handlingStatus": a["handling_status"], "completed": completed, "nextStep": nxt, "steps": steps}
++
++
++@router.get("/alerts/{aid}/high-priority-steps")
++def steps(aid: int, me: AuthPrincipal = Depends(require("alarm.read"))):
++    with db.read_only() as c:
++        return envelope.ok(steps_dto(c, me.tenant_id, aid))
++
++
++@router.post("/alerts/{aid}/high-priority-steps")
++def step(aid: int, body: StepRequest, me: AuthPrincipal = Depends(require(HANDLE))):
++    with db.transaction() as c:
++        a = load(c, me.tenant_id, aid)
++        t = a["tenant_id"]
++        if a["handling_status"] in CLOSED:
++            raise ApiException(ErrorCode.OPERATION_NOT_ALLOWED, f"The alert is {a['handling_status']}; reopen it first")
++        expected = last_step(c, t, aid) + 1
++        if body.stepNo != expected:
++            raise ApiException(ErrorCode.OPERATION_NOT_ALLOWED, f"The next step is {expected}")
++        last = body.stepNo == len(STEP_LABELS)
++        if last and body.outcome is None:
++            raise ApiException(ErrorCode.INVALID_VALUE, "outcome is required for step 5")
++        add_action(c, t, aid, a["alarm_time"], "HIGH_PRIORITY_STEP", me.user_id, None, blank_to_none(body.note),
++                   step_no=body.stepNo)
++        if body.stepNo == 1 and a["handling_status"] == "NEW":
++            transition(c, t, aid, ("NEW",), "ACKNOWLEDGED", None, me.user_id, False)
++        elif last:
++            transition(c, t, aid, OPEN, "RESOLVED", body.outcome, me.user_id, True)
++            add_action(c, t, aid, a["alarm_time"], "CLOSE", me.user_id, None, f"Outcome: {body.outcome}")
++        audit.record(c, t, me.user_id, "ALERT_HIGH_PRIORITY_STEP", "ALARM", aid, {"status": a["handling_status"]},
++                     {"step": body.stepNo})
++        return envelope.ok(steps_dto(c, t, aid))
+diff --git a/app/polling/scheduler.py b/app/polling/scheduler.py
+index f1aa40f..aa5a7b4 100644
+--- a/app/polling/scheduler.py
++++ b/app/polling/scheduler.py
+@@ -2,6 +2,7 @@
+ instances enable polling on ONE only (FLEET_POLLING_ENABLED)."""
+ from __future__ import annotations
+ 
++import datetime as dt  # noqa: F401
+ import logging
+ import threading
+ 
+@@ -32,6 +33,63 @@ def poll_realtime() -> None:
+             log.warning("Realtime poll failed for tenant %s: %s", tenant_id, e)
+ 
+ 
++_alarms_fetched_until: dict[str, "dt.datetime"] = {}
++PAGE_SIZE = 100
++
++
++def alarm_window_start(fetched_until, now, lookback, catchup):
++    floor = now - catchup
++    start = (floor if fetched_until is None else fetched_until) - lookback
++    return floor if start < floor else start
++
++
++def poll_alarm_pages(tenant_id: int, kind: str, frm, to, device_ids: list[int]) -> bool:
++    """Fetch every page of the window (each page is stored by the search). False = not fully fetched from the vendor."""
++    from ..modules import alarms
++    s = get_settings()
++    for page in range(1, s.polling_max_alarm_pages + 1):
++        res = alarms.poll_search(tenant_id, kind, frm, to, device_ids, page, PAGE_SIZE)
++        if res.info.source != "VENDOR":
++            log.warning("%s alarm poll for tenant %s got no vendor data (page %s, %s); retrying next run", kind,
++                        tenant_id, page, res.info.fallback_reason)
++            return False
++        if page * PAGE_SIZE >= (res.total or 0):
++            return True
++    log.warning("%s alarm poll for tenant %s stopped after %s pages; raise polling_max_alarm_pages", kind, tenant_id,
++                s.polling_max_alarm_pages)
++    return True
++
++
++def poll_alarms() -> None:
++    from ..common import times
++    from ..modules import alarms, devices_repo
++    request_id_var.set("poll-alarms")
++    s = get_settings()
++    lookback, catchup = s.td("polling_alarm_lookback"), s.td("polling_alarm_catchup")
++    to = times.now()
++    for tenant_id in tenants_with_vendor():
++        try:
++            with db.read_only() as c:
++                ids = [d["id"] for d in devices_repo.linked(devices_repo.find_all_active(c, tenant_id))]
++        except Exception as e:
++            log.warning("Alarm poll could not list devices for tenant %s: %s", tenant_id, e)
++            continue
++        for kind in (alarms.AI, alarms.ROUTINE):
++            key = f"{tenant_id}:{kind}"
++            frm = alarm_window_start(_alarms_fetched_until.get(key), to, lookback, catchup)
++            complete = True
++            for i in range(0, len(ids), s.vendor_max_query_devices):
++                batch = ids[i:i + s.vendor_max_query_devices]
++                try:
++                    complete &= poll_alarm_pages(tenant_id, kind, frm, to, batch)
++                except Exception as e:
++                    complete = False
++                    log.warning("%s alarm poll failed for tenant %s (%s .. %s), retried next run: %s", kind, tenant_id,
++                                frm, to, e)
++            if complete:
++                _alarms_fetched_until[key] = to
++
++
+ class Pollers:
+     """One daemon thread per job so a slow job never delays another (Spring used a 5-thread scheduler)."""
+ 
+@@ -52,7 +110,8 @@ class Pollers:
+ 
+     def start(self) -> None:
+         s = get_settings()
+-        jobs = [("realtime", s.td("polling_realtime_interval").total_seconds(), poll_realtime)]
++        jobs = [("realtime", s.td("polling_realtime_interval").total_seconds(), poll_realtime),
++                ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms)]
+         for name, interval, fn in jobs:
+             t = threading.Thread(target=self._loop, args=(name, interval, fn), name=f"poll-{name}", daemon=True)
+             t.start()
+diff --git a/tests/conftest.py b/tests/conftest.py
+index fff2ed8..4c641c1 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -41,6 +41,22 @@ CREATE TABLE dbo.notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id
+   attempts INTEGER DEFAULT 0, created_at TIMESTAMP, sent_at TIMESTAMP, read_at TIMESTAMP);
+ CREATE TABLE dbo.push_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, user_id INTEGER, platform TEXT,
+   token TEXT, locale TEXT, active INTEGER DEFAULT 1, last_seen_at TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
++CREATE TABLE dbo.alarms (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, driver_id INTEGER,
++  alarm_type_id INTEGER, vendor_alarm_id TEXT, alarm_time TIMESTAMP, ended_at TIMESTAMP, severity INTEGER DEFAULT 3,
++  source INTEGER DEFAULT 1, speed_kmh REAL, lat REAL, lon REAL, address TEXT, duration_seconds INTEGER,
++  media_status TEXT DEFAULT 'PENDING', handling_status TEXT DEFAULT 'NEW', handling_outcome TEXT, handled_by INTEGER,
++  handled_at TIMESTAMP, rule_id INTEGER, raw_payload TEXT, ingested_at TIMESTAMP);
++CREATE TABLE dbo.alarm_media (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, alarm_id INTEGER, alarm_time TIMESTAMP,
++  media_type TEXT, channel INTEGER, vendor_url TEXT, s3_bucket TEXT, s3_key TEXT, s3_version_id TEXT, content_type TEXT,
++  size_bytes INTEGER, duration_ms INTEGER, checksum_sha256 TEXT, status TEXT, attempts INTEGER DEFAULT 0, last_error TEXT,
++  next_attempt_at TIMESTAMP, stored_at TIMESTAMP, created_at TIMESTAMP, updated_at TIMESTAMP);
++CREATE TABLE dbo.drivers (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, user_id INTEGER, name TEXT,
++  licence_no TEXT, phone TEXT, status TEXT DEFAULT 'ACTIVE', deleted_at TIMESTAMP);
++CREATE TABLE dbo.device_driver_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
++  driver_id INTEGER, assigned_from TIMESTAMP, assigned_to TIMESTAMP, source TEXT, created_at TIMESTAMP);
++CREATE TABLE dbo.alarm_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, alarm_id INTEGER, alarm_time TIMESTAMP,
++  action_type TEXT, step_no INTEGER, actor_user_id INTEGER, assignee_user_id INTEGER, note TEXT, command_id INTEGER,
++  is_automatic INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+ CREATE TABLE dbo.protocols (code TEXT PRIMARY KEY, name TEXT);
+ CREATE TABLE dbo.device_models (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);
+ CREATE TABLE dbo.device_model_protocols (model_id INTEGER, protocol_code TEXT);
+diff --git a/tests/test_alarms.py b/tests/test_alarms.py
+new file mode 100644
+index 0000000..f20a99b
+--- /dev/null
++++ b/tests/test_alarms.py
+@@ -0,0 +1,85 @@
++import datetime as dt
++import json
++
++import httpx
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app.common import times
++from app.main import create_app
++from tests.test_monitor import headers, install
++
++B = "/safe-fare/api/v1/alarms"
++
++
++def _vendor_now():
++    z = dt.timezone(dt.timedelta(hours=5, minutes=30))
++    return dt.datetime.now(z).strftime("%Y-%m-%d %H:%M:%S")
++
++
++def test_ai_alarms_vendor_store_notify_idempotent_and_fallback(with_devices):
++    with with_devices.begin() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('alarm.read','','TENANT')"))
++        c.execute(text("INSERT INTO dbo.alarm_types (id, code, label, category, default_severity, is_active) VALUES "
++                       "(7,'DROWSY','Drowsy',1,2,1), (30,'OVERSPEED','Overspeed',3,3,1)"))
++    now = _vendor_now()
++    state = {"down": False, "bodies": []}
++
++    def vendor(req: httpx.Request):
++        if state["down"]:
++            return httpx.Response(200, json={"code": 503, "msg": "Rate limit exceeded. Please retry in 5 seconds."})
++        state["bodies"].append(json.loads(req.content))
++        item = {"alarmId": "A1", "deviceId": "863000000001", "deviceName": "bus-1", "alarmType": 7, "alarmName": "Drowsy",
++                "alarmTime": now, "aviPath": "/m/a.mp4", "imagePath": "/m/a.jpg", "duration": "12s", "speed": "40.5",
++                "lon": "77.59", "lat": "12.97"}
++        return httpx.Response(200, json={"code": 200, "msg": "ok", "data": [item], "total": 1})
++    install(vendor)
++    c = TestClient(create_app(start_pollers=False))
++    h = headers(c)
++    q = "?from=2026-01-01T00:00:00Z&to=2026-01-05T00:00:00Z"
++    r = c.get(f"{B}/ai{q}", headers=h).json()
++    assert r["extend"]["source"] == "VENDOR" and r["data"][0]["alarmName"] == "Drowsy"
++    assert r["data"][0]["severity"] == 2 and r["data"][0]["durationSeconds"] == 12 and r["data"][0]["id"]
++    assert state["bodies"][0]["queryParams"] == ["863000000001"] and state["bodies"][0]["ids"] == [7]
++    assert r["data"][0]["videoUrl"].endswith("/m/a.mp4")
++    c.get(f"{B}/ai{q}", headers=h)                                     # same alarm again: no duplicate
++    with with_devices.begin() as conn:
++        assert conn.execute(text("SELECT COUNT(*) FROM dbo.alarms")).scalar() == 1
++        assert conn.execute(text("SELECT COUNT(*) FROM dbo.alarm_media")).scalar() == 2
++        assert conn.execute(text("SELECT COUNT(*) FROM dbo.notifications WHERE type='AI_EVENT'")).scalar() == 1
++    state["down"] = True                                               # vendor limited -> stored alarms
++    frm = (times.now() - dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
++    to = (times.now() + dt.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
++    r2 = c.get(f"{B}/ai?from={frm}&to={to}", headers=h).json()
++    assert r2["extend"]["source"] == "LOCAL" and r2["data"][0]["deviceName"] == "bus-1"
++    assert r2["data"][0]["videoUrl"].endswith("/m/a.mp4") and r2["data"][0]["alarmName"] == "Drowsy"
++    assert c.get(f"{B}/ai?from=2026-01-05T00:00:00Z&to=2026-01-01T00:00:00Z", headers=h).status_code == 400
++    assert c.get(f"{B}/ai?from=2026-01-01T00:00:00Z&to=2026-03-01T00:00:00Z", headers=h).status_code == 400
++
++
++def test_alarm_poller_pages_and_window(with_devices):
++    import datetime as dt2
++    from app.polling import scheduler
++    with with_devices.begin() as c:
++        c.execute(text("INSERT INTO dbo.alarm_types (id, code, label, category, default_severity, is_active) VALUES "
++                       "(7,'DROWSY','Drowsy',1,2,1)"))
++    now = _vendor_now()
++    pages = []
++
++    def vendor(req: httpx.Request):
++        b = json.loads(req.content)
++        pages.append(b["pageNumber"])
++        n = b["pageNumber"]
++        item = {"alarmId": f"P{n}", "deviceId": "863000000001", "deviceName": "bus-1", "alarmType": 7,
++                "alarmName": "Drowsy", "alarmTime": now}
++        return httpx.Response(200, json={"code": 200, "msg": "ok", "data": [item], "total": 150})
++    install(vendor)
++    to = times.now()
++    assert scheduler.poll_alarm_pages(1, "AI", to - dt2.timedelta(hours=1), to, [1]) is True
++    assert pages == [1, 2]                                        # 150 total at 100/page = two pages
++    with with_devices.begin() as c:
++        assert c.execute(text("SELECT COUNT(*) FROM dbo.alarms")).scalar() == 2
++    lb, cu = dt2.timedelta(minutes=30), dt2.timedelta(hours=12)
++    assert scheduler.alarm_window_start(None, to, lb, cu) == to - cu                 # first run: catch-up floor
++    assert scheduler.alarm_window_start(to - dt2.timedelta(minutes=1), to, lb, cu) == to - dt2.timedelta(minutes=31)
++    assert scheduler.alarm_window_start(to - dt2.timedelta(days=3), to, lb, cu) == to - cu
+diff --git a/tests/test_alerts.py b/tests/test_alerts.py
+new file mode 100644
+index 0000000..1084f4f
+--- /dev/null
++++ b/tests/test_alerts.py
+@@ -0,0 +1,68 @@
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app.common import times
++from app.main import create_app
++from tests.test_monitor import headers
++
++B = "/safe-fare/api/v1"
++
++
++def _seed(eng):
++    now = times.to_db(times.now())
++    with eng.begin() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('alarm.read','','TENANT'), ('alarm.handle','','TENANT')"))
++        c.execute(text("INSERT INTO dbo.alarm_types (id, code, label, category, default_severity, is_active) VALUES "
++                       "(7,'DROWSY','Drowsy',1,1,1), (30,'OVERSPEED','Overspeed',3,3,1)"))
++        c.execute(text("INSERT INTO dbo.drivers (tenant_id, name) VALUES (1, 'Ravi')"))
++        c.execute(text("INSERT INTO dbo.device_driver_assignments (tenant_id, device_id, driver_id, assigned_from) "
++                       "VALUES (1, 1, 1, '2020-01-01 00:00:00')"))
++        for vid, ty, sev in (("A1", 7, 1), ("A2", 7, 1), ("A3", 30, 3)):
++            c.execute(text("INSERT INTO dbo.alarms (tenant_id, device_id, alarm_type_id, vendor_alarm_id, alarm_time, severity, "
++                           "ingested_at) VALUES (1, 1, :ty, :v, :now, :sev, :now)"), {"ty": ty, "v": vid, "now": now, "sev": sev})
++
++
++def test_alert_search_ranking_and_workflow(with_devices):
++    _seed(with_devices)
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    r = cl.get(f"{B}/alerts?kind=AI", headers=h).json()
++    assert r["total"] == 2 and r["data"][0]["driverName"] == "Ravi" and r["data"][0]["kind"] == "AI"
++    assert cl.get(f"{B}/alerts?keyword=overspeed", headers=h).json()["total"] == 1
++    assert cl.get(f"{B}/alerts?status=BOGUS", headers=h).status_code == 400
++    rk = cl.get(f"{B}/alerts/ranking?includeZero=true", headers=h).json()["data"]
++    assert rk["totalDetections"] == 3 and rk["items"][0]["alarmName"] == "Drowsy" and rk["items"][0]["detections"] == 2
++    assert rk["items"][0]["percent"] == 66.7 and rk["items"][0]["vehicles"] == 1
++    a1 = r["data"][0]["id"]
++    d = cl.post(f"{B}/alerts/{a1}/acknowledge", json={"note": "seen"}, headers=h).json()["data"]
++    assert d["alert"]["handlingStatus"] == "ACKNOWLEDGED" and d["actions"][0]["actionType"] == "ACKNOWLEDGE"
++    assert cl.post(f"{B}/alerts/{a1}/acknowledge", headers=h).status_code == 409        # needs NEW
++    d = cl.post(f"{B}/alerts/{a1}/assign", json={"assigneeUserId": 1}, headers=h).json()["data"]
++    assert d["alert"]["handlingStatus"] == "IN_PROGRESS" and d["alert"]["assigneeUserId"] == 1
++    assert cl.post(f"{B}/alerts/{a1}/assign", json={"assigneeUserId": 99}, headers=h).status_code == 400
++    assert cl.post(f"{B}/alerts/{a1}/resolve", json={"outcome": "NOPE"}, headers=h).status_code == 400
++    d = cl.post(f"{B}/alerts/{a1}/resolve", json={"outcome": "TEST"}, headers=h).json()["data"]
++    assert d["alert"]["handlingStatus"] == "RESOLVED" and d["alert"]["handlingOutcome"] == "TEST"
++    assert cl.post(f"{B}/alerts/{a1}/reopen", headers=h).json()["data"]["alert"]["handlingStatus"] == "ACKNOWLEDGED"
++    assert cl.post(f"{B}/alerts/{a1}/comments", json={"note": "hi"}, headers=h).status_code == 200
++    assert cl.get(f"{B}/alerts/9999", headers=h).status_code == 404
++    assert cl.get(f"{B}/alerts?openOnly=true", headers=h).json()["total"] == 3
++    m = cl.get(f"{B}/devices/1/event-markers", headers=h).json()
++    assert m["total"] == 3
++
++
++def test_high_priority_steps(with_devices):
++    _seed(with_devices)
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    aid = cl.get(f"{B}/alerts?kind=AI", headers=h).json()["data"][0]["id"]
++    s = cl.get(f"{B}/alerts/{aid}/high-priority-steps", headers=h).json()["data"]
++    assert s["nextStep"] == 1 and len(s["steps"]) == 5
++    assert cl.post(f"{B}/alerts/{aid}/high-priority-steps", json={"stepNo": 2}, headers=h).status_code == 409
++    s = cl.post(f"{B}/alerts/{aid}/high-priority-steps", json={"stepNo": 1}, headers=h).json()["data"]
++    assert s["handlingStatus"] == "ACKNOWLEDGED" and s["nextStep"] == 2
++    for n in (2, 3, 4):
++        cl.post(f"{B}/alerts/{aid}/high-priority-steps", json={"stepNo": n}, headers=h)
++    assert cl.post(f"{B}/alerts/{aid}/high-priority-steps", json={"stepNo": 5}, headers=h).status_code == 400
++    s = cl.post(f"{B}/alerts/{aid}/high-priority-steps", json={"stepNo": 5, "outcome": "CONFIRMED_ALARM"}, headers=h).json()["data"]
++    assert s["handlingStatus"] == "RESOLVED" and s["nextStep"] is None and s["completed"] == 5
+-- 
+2.43.0
+

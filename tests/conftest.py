@@ -41,6 +41,22 @@ CREATE TABLE dbo.notifications (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id 
   attempts INTEGER DEFAULT 0, created_at TIMESTAMP, sent_at TIMESTAMP, read_at TIMESTAMP);
 CREATE TABLE dbo.push_tokens (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, user_id INTEGER, platform TEXT,
   token TEXT, locale TEXT, active INTEGER DEFAULT 1, last_seen_at TIMESTAMP, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE dbo.alarms (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, driver_id INTEGER,
+  alarm_type_id INTEGER, vendor_alarm_id TEXT, alarm_time TIMESTAMP, ended_at TIMESTAMP, severity INTEGER DEFAULT 3,
+  source INTEGER DEFAULT 1, speed_kmh REAL, lat REAL, lon REAL, address TEXT, duration_seconds INTEGER,
+  media_status TEXT DEFAULT 'PENDING', handling_status TEXT DEFAULT 'NEW', handling_outcome TEXT, handled_by INTEGER,
+  handled_at TIMESTAMP, rule_id INTEGER, raw_payload TEXT, ingested_at TIMESTAMP);
+CREATE TABLE dbo.alarm_media (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, alarm_id INTEGER, alarm_time TIMESTAMP,
+  media_type TEXT, channel INTEGER, vendor_url TEXT, s3_bucket TEXT, s3_key TEXT, s3_version_id TEXT, content_type TEXT,
+  size_bytes INTEGER, duration_ms INTEGER, checksum_sha256 TEXT, status TEXT, attempts INTEGER DEFAULT 0, last_error TEXT,
+  next_attempt_at TIMESTAMP, stored_at TIMESTAMP, created_at TIMESTAMP, updated_at TIMESTAMP);
+CREATE TABLE dbo.drivers (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, user_id INTEGER, name TEXT,
+  licence_no TEXT, phone TEXT, status TEXT DEFAULT 'ACTIVE', deleted_at TIMESTAMP);
+CREATE TABLE dbo.device_driver_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER,
+  driver_id INTEGER, assigned_from TIMESTAMP, assigned_to TIMESTAMP, source TEXT, created_at TIMESTAMP);
+CREATE TABLE dbo.alarm_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, alarm_id INTEGER, alarm_time TIMESTAMP,
+  action_type TEXT, step_no INTEGER, actor_user_id INTEGER, assignee_user_id INTEGER, note TEXT, command_id INTEGER,
+  is_automatic INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE dbo.protocols (code TEXT PRIMARY KEY, name TEXT);
 CREATE TABLE dbo.device_models (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);
 CREATE TABLE dbo.device_model_protocols (model_id INTEGER, protocol_code TEXT);

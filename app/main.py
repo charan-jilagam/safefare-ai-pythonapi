@@ -14,10 +14,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .common import audit, envelope
 from .common.errors import ApiException, ErrorCode
 from .config import get_settings
-from .modules import assets, auth, me, monitor, notifications, reference, vendor_users
+from .modules import alarms, alerts, assets, auth, me, monitor, notifications, reference, vendor_users
 
 log = logging.getLogger("safefare")
-ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router]
+ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router]
 
 
 def _details(code: ErrorCode, field_errors=None) -> dict:
