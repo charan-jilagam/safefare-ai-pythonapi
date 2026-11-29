@@ -84,12 +84,12 @@ def execute(conn: Connection, sql: str, **params: Any) -> int:
     return conn.execute(text(sql), params).rowcount
 
 
-def insert_returning_id(conn: Connection, table: str, values: dict[str, Any]) -> int:
+def insert_returning_id(conn: Connection, table: str, values: dict[str, Any], id_col: str = "id") -> int:
     """INSERT and return the identity value (SQL Server OUTPUT INSERTED.id; SQLite lastrowid in tests)."""
     cols = ", ".join(values)
     marks = ", ".join(f":{k}" for k in values)
     if conn.dialect.name == "mssql":
-        r = conn.execute(text(f"INSERT INTO dbo.{table} ({cols}) OUTPUT INSERTED.id VALUES ({marks})"), values)
+        r = conn.execute(text(f"INSERT INTO dbo.{table} ({cols}) OUTPUT INSERTED.{id_col} VALUES ({marks})"), values)
         return int(r.scalar_one())
     r = conn.execute(text(f"INSERT INTO dbo.{table} ({cols}) VALUES ({marks})"), values)
     return int(r.lastrowid)

@@ -14,7 +14,7 @@
 | Alarms (AI + routine + recent), alarm poller, new-alarm notifications | alarm/*, polling | ✅ done (AI path + poller tested; routine paths share code, not separately tested) |
 | Alerts: search, ranking, workflow, 5-step flow, event markers | alert/* | ✅ done, tested |
 | Reference data + static status catalog | reference/* | ✅ done, tested |
-| Users / roles / permissions / menus admin, tenants (platform) | user/*, role/*, menu/*, platform/* | ⏳ |
+| Users, roles, permission catalog, role-menu grid, menus admin, platform tenants | user/*, role/*, menu/*, platform/* | ✅ done, tested (SQLite stand-in) |
 | Trips CRUD/summary/route + trip builder + trip poller | trip/* | ✅ done, tested |
 | Dispatch, driver app, workforce | dispatch/*, driverapp/*, workforce/* | ⏳ |
 | Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
@@ -22,7 +22,8 @@
 | Alarm rules | alarmrule/* | ✅ done, tested |
 | Reports (+ Excel/PDF export), dashboard, safety, mobile | report/* (3887 lines), dashboard/*, safety/*, mobile/* | ⏳ |
 | Notifications + push tokens | notification/* | ✅ done, tested |
-| Commands, video, voice, audit log API, assistant, search | command/*, video/*, voice/*, … | ⏳ |
+| Audit log API | audit/AuditController | ✅ done, tested |
+| Commands, video, voice, assistant, search | command/*, video/*, voice/*, … | ⏳ |
 
 Porting recipe for each remaining module (keeps behaviour identical):
 1. `modules/<name>.py` with an `APIRouter(prefix="/api/v1/...")`; endpoints are plain `def` (run in the thread pool).

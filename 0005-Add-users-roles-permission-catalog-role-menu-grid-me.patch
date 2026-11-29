@@ -1,0 +1,1360 @@
+From 6c700f0145276ea12b188fd022f2128448415d9b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 01:11:35 +0530
+Subject: [PATCH] Add users, roles, permission catalog, role-menu grid, menus
+ admin, platform tenants, audit-log API
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018vXEMcKhD5t6J2xfTSqdBE
+---
+ PORTING_STATUS.md            |   5 +-
+ app/db.py                    |   4 +-
+ app/main.py                  |   4 +-
+ app/modules/audit_logs.py    |  56 +++++
+ app/modules/menus_admin.py   | 123 +++++++++++
+ app/modules/platform.py      | 176 +++++++++++++++
+ app/modules/roles.py         | 403 +++++++++++++++++++++++++++++++++++
+ app/modules/users.py         | 291 +++++++++++++++++++++++++
+ tests/conftest.py            |   2 +-
+ tests/test_admin_platform.py |  71 ++++++
+ tests/test_roles.py          |  45 ++++
+ tests/test_users.py          |  41 ++++
+ 12 files changed, 1214 insertions(+), 7 deletions(-)
+ create mode 100644 app/modules/audit_logs.py
+ create mode 100644 app/modules/menus_admin.py
+ create mode 100644 app/modules/platform.py
+ create mode 100644 app/modules/roles.py
+ create mode 100644 app/modules/users.py
+ create mode 100644 tests/test_admin_platform.py
+ create mode 100644 tests/test_roles.py
+ create mode 100644 tests/test_users.py
+
+diff --git a/PORTING_STATUS.md b/PORTING_STATUS.md
+index 449d9a3..0737f5f 100644
+--- a/PORTING_STATUS.md
++++ b/PORTING_STATUS.md
+@@ -14,7 +14,7 @@
+ | Alarms (AI + routine + recent), alarm poller, new-alarm notifications | alarm/*, polling | ✅ done (AI path + poller tested; routine paths share code, not separately tested) |
+ | Alerts: search, ranking, workflow, 5-step flow, event markers | alert/* | ✅ done, tested |
+ | Reference data + static status catalog | reference/* | ✅ done, tested |
+-| Users / roles / permissions / menus admin, tenants (platform) | user/*, role/*, menu/*, platform/* | ⏳ |
++| Users, roles, permission catalog, role-menu grid, menus admin, platform tenants | user/*, role/*, menu/*, platform/* | ✅ done, tested (SQLite stand-in) |
+ | Trips CRUD/summary/route + trip builder + trip poller | trip/* | ✅ done, tested |
+ | Dispatch, driver app, workforce | dispatch/*, driverapp/*, workforce/* | ⏳ |
+ | Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
+@@ -22,7 +22,8 @@
+ | Alarm rules | alarmrule/* | ✅ done, tested |
+ | Reports (+ Excel/PDF export), dashboard, safety, mobile | report/* (3887 lines), dashboard/*, safety/*, mobile/* | ⏳ |
+ | Notifications + push tokens | notification/* | ✅ done, tested |
+-| Commands, video, voice, audit log API, assistant, search | command/*, video/*, voice/*, … | ⏳ |
++| Audit log API | audit/AuditController | ✅ done, tested |
++| Commands, video, voice, assistant, search | command/*, video/*, voice/*, … | ⏳ |
+ 
+ Porting recipe for each remaining module (keeps behaviour identical):
+ 1. `modules/<name>.py` with an `APIRouter(prefix="/api/v1/...")`; endpoints are plain `def` (run in the thread pool).
+diff --git a/app/db.py b/app/db.py
+index 24eff6c..5e6d955 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -84,12 +84,12 @@ def execute(conn: Connection, sql: str, **params: Any) -> int:
+     return conn.execute(text(sql), params).rowcount
+ 
+ 
+-def insert_returning_id(conn: Connection, table: str, values: dict[str, Any]) -> int:
++def insert_returning_id(conn: Connection, table: str, values: dict[str, Any], id_col: str = "id") -> int:
+     """INSERT and return the identity value (SQL Server OUTPUT INSERTED.id; SQLite lastrowid in tests)."""
+     cols = ", ".join(values)
+     marks = ", ".join(f":{k}" for k in values)
+     if conn.dialect.name == "mssql":
+-        r = conn.execute(text(f"INSERT INTO dbo.{table} ({cols}) OUTPUT INSERTED.id VALUES ({marks})"), values)
++        r = conn.execute(text(f"INSERT INTO dbo.{table} ({cols}) OUTPUT INSERTED.{id_col} VALUES ({marks})"), values)
+         return int(r.scalar_one())
+     r = conn.execute(text(f"INSERT INTO dbo.{table} ({cols}) VALUES ({marks})"), values)
+     return int(r.lastrowid)
+diff --git a/app/main.py b/app/main.py
+index c0fdde6..42ca978 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,10 +14,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
+ from .common import audit, envelope
+ from .common.errors import ApiException, ErrorCode
+ from .config import get_settings
+-from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, auth, me, monitor, notifications, reference, vendor_users
++from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
+ 
+ log = logging.getLogger("safefare")
+-ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router]
++ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, platform.router, audit_logs.router]
+ 
+ 
+ def _details(code: ErrorCode, field_errors=None) -> dict:
+diff --git a/app/modules/audit_logs.py b/app/modules/audit_logs.py
+new file mode 100644
+index 0000000..ce9ca90
+--- /dev/null
++++ b/app/modules/audit_logs.py
+@@ -0,0 +1,56 @@
++"""Read-only audit trail of the caller's tenant (/api/v1/audit-logs, audit.read)."""
++from __future__ import annotations
++
++import datetime as dt
++import json
++
++from fastapi import APIRouter, Depends, Query
++
++from .. import db
++from ..common import envelope, paging, ranges, times
++from ..common.util import blank_to_none
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++
++router = APIRouter(prefix="/api/v1/audit-logs", tags=["audit"])
++
++
++def _json(s):
++    if s is None or not str(s).strip():
++        return None
++    try:
++        return json.loads(s)
++    except ValueError:
++        return s
++
++
++def _escape(s: str) -> str:
++    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
++
++
++@router.get("")
++def list_audit(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++               actorUserId: int | None = None, action: str | None = Query(None, max_length=60),
++               entityType: str | None = Query(None, max_length=40), entityId: str | None = Query(None, max_length=60),
++               pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++               me: AuthPrincipal = Depends(require("audit.read"))):
++    rng = ranges.of(frm, to, dt.timedelta(days=7), dt.timedelta(days=92))
++    act = blank_to_none(action.strip() if action else None)
++    where = (" WHERE (:t = 0 OR a.tenant_id = :t) AND a.occurred_at >= :f AND a.occurred_at < :to "
++             "AND (:actor IS NULL OR a.actor_user_id = :actor) AND (:act IS NULL OR a.action LIKE :act ESCAPE '\\') "
++             "AND (:et IS NULL OR a.entity_type = :et) AND (:eid IS NULL OR a.entity_id = :eid)")
++    p = {"t": me.tenant_id, "f": times.to_db(rng.start), "to": times.to_db(rng.end), "actor": actorUserId,
++         "act": None if act is None else _escape(act) + "%", "et": blank_to_none(entityType),
++         "eid": blank_to_none(entityId)}
++    with db.read_only() as c:
++        total = int(db.scalar(c, "SELECT COUNT(*) FROM dbo.audit_log a" + where, **p) or 0)
++        rows = db.rows(c, "SELECT a.id, a.actor_user_id, u.display_name AS actor_name, a.action, a.entity_type, a.entity_id, "
++                          "a.before_data, a.after_data, a.ip_address, a.request_id, a.occurred_at "
++                          "FROM dbo.audit_log a LEFT JOIN dbo.users u ON u.id = a.actor_user_id" + where + " "
++                       + db.page_clause(c.dialect.name, "a.occurred_at DESC, a.id DESC", paging.offset(pageNumber, pageSize),
++                                        pageSize), **p)
++    return envelope.page([{
++        "id": r["id"], "actorUserId": r["actor_user_id"], "actorName": r["actor_name"], "action": r["action"],
++        "entityType": r["entity_type"], "entityId": r["entity_id"], "before": _json(r["before_data"]),
++        "after": _json(r["after_data"]), "ipAddress": r["ip_address"], "requestId": r["request_id"],
++        "occurredAt": times.format_api(times.as_utc(r["occurred_at"]))} for r in rows], total)
+diff --git a/app/modules/menus_admin.py b/app/modules/menus_admin.py
+new file mode 100644
+index 0000000..f6cb32d
+--- /dev/null
++++ b/app/modules/menus_admin.py
+@@ -0,0 +1,123 @@
++"""Menu administration (/api/v1/menus, menu.manage): the global navigation tree."""
++from __future__ import annotations
++
++from fastapi import APIRouter, Depends
++from pydantic import BaseModel, Field
++
++from .. import db
++from ..common import audit, envelope
++from ..common.errors import ApiException, ErrorCode
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++
++router = APIRouter(prefix="/api/v1/menus", tags=["menus"], dependencies=[Depends(require("menu.manage"))])
++COLS = ("id, parent_id, menu_key, title, route_key, route_path, icon, required_permission_code, sort_order, "
++        "is_visible, is_active")
++
++
++def _node(m: dict) -> dict:
++    return {"id": m["id"], "parentId": m["parent_id"], "menuKey": m["menu_key"], "title": m["title"],
++            "routeKey": m["route_key"], "routePath": m["route_path"], "icon": m["icon"],
++            "requiredPermissionCode": m["required_permission_code"], "sortOrder": m["sort_order"] or 0,
++            "visible": bool(m["is_visible"]), "active": bool(m["is_active"]), "children": []}
++
++
++class MenuItemRequest(BaseModel):
++    parentId: int | None = None
++    menuKey: str = Field(pattern=r"^[a-z0-9._-]{1,100}$")
++    title: str = Field(min_length=1, max_length=120)
++    routeKey: str | None = Field(None, max_length=100)
++    routePath: str | None = Field(None, max_length=255, pattern=r"^/.*")
++    icon: str | None = Field(None, max_length=100)
++    requiredPermissionCode: str | None = Field(None, max_length=60)
++    sortOrder: int | None = None
++    visible: bool | None = None
++    active: bool | None = None
++
++
++def _load(conn, mid: int) -> dict:
++    m = db.one(conn, f"SELECT {COLS} FROM dbo.menu_items WHERE id = :i", i=mid)
++    if not m:
++        raise ApiException.not_found("Menu item")
++    return m
++
++
++def _tree(conn) -> list[dict]:
++    items = db.rows(conn, f"SELECT {COLS} FROM dbo.menu_items ORDER BY sort_order, id")
++    nodes = {m["id"]: _node(m) for m in items}
++    roots = []
++    for m in items:
++        if m["parent_id"] is None:
++            roots.append(nodes[m["id"]])
++        elif m["parent_id"] in nodes:
++            nodes[m["parent_id"]]["children"].append(nodes[m["id"]])
++    return roots
++
++
++def _validate_parent(conn, item_id, parent_id):
++    parents = {r["id"]: r["parent_id"] for r in db.rows(conn, "SELECT id, parent_id FROM dbo.menu_items")}
++    if parent_id not in parents:
++        raise ApiException(ErrorCode.INVALID_PARENT, "Parent menu item does not exist")
++    cur, seen = parent_id, set()
++    while cur is not None and cur not in seen:
++        if cur == item_id:
++            raise ApiException(ErrorCode.INVALID_PARENT, "Parent would create a cycle")
++        seen.add(cur)
++        cur = parents.get(cur)
++
++
++def _values(conn, item_id, req: MenuItemRequest) -> dict:
++    if req.parentId is not None:
++        _validate_parent(conn, item_id, req.parentId)
++    if req.requiredPermissionCode is not None and not db.one(
++            conn, "SELECT code FROM dbo.permissions WHERE code = :c", c=req.requiredPermissionCode):
++        raise ApiException(ErrorCode.INVALID_REFERENCE, "Unknown permission code")
++    return {"parent_id": req.parentId, "menu_key": req.menuKey, "title": req.title.strip(), "route_key": req.routeKey,
++            "route_path": req.routePath, "icon": req.icon, "required_permission_code": req.requiredPermissionCode,
++            "sort_order": 0 if req.sortOrder is None else req.sortOrder,
++            "is_visible": 1 if req.visible is None or req.visible else 0,
++            "is_active": 1 if req.active is None or req.active else 0}
++
++
++@router.get("")
++def all_menus():
++    with db.read_only() as c:
++        return envelope.listing(_tree(c))
++
++
++@router.get("/{mid}")
++def get_menu(mid: int):
++    with db.read_only() as c:
++        return envelope.ok(_node(_load(c, mid)))
++
++
++@router.post("")
++def create_menu(body: MenuItemRequest, me: AuthPrincipal = Depends(require("menu.manage"))):
++    with db.transaction() as c:
++        vals = _values(c, None, body)
++        mid = db.insert_returning_id(c, "menu_items", vals)
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "MENU_CREATE", "MENU_ITEM", mid, None, body.model_dump())
++        return envelope.created(_node(_load(c, mid)))
++
++
++@router.put("/{mid}")
++def update_menu(mid: int, body: MenuItemRequest, me: AuthPrincipal = Depends(require("menu.manage"))):
++    with db.transaction() as c:
++        _load(c, mid)
++        vals = _values(c, mid, body)
++        sets = ", ".join(f"{k} = :{k}" for k in vals)
++        db.execute(c, f"UPDATE dbo.menu_items SET {sets} WHERE id = :_id", _id=mid, **vals)
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "MENU_UPDATE", "MENU_ITEM", mid, None, body.model_dump())
++        return envelope.ok(_node(_load(c, mid)))
++
++
++@router.delete("/{mid}")
++def delete_menu(mid: int, me: AuthPrincipal = Depends(require("menu.manage"))):
++    with db.transaction() as c:
++        m = _load(c, mid)
++        if db.one(c, "SELECT id FROM dbo.menu_items WHERE parent_id = :i", i=mid):
++            raise ApiException(ErrorCode.MENU_HAS_CHILDREN)
++        db.execute(c, "DELETE FROM dbo.menu_items WHERE id = :i", i=mid)
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "MENU_DELETE", "MENU_ITEM", mid,
++                     {"menuKey": m["menu_key"]}, None)
++    return envelope.ok(None)
+diff --git a/app/modules/platform.py b/app/modules/platform.py
+new file mode 100644
+index 0000000..b252c49
+--- /dev/null
++++ b/app/modules/platform.py
+@@ -0,0 +1,176 @@
++"""Safe-Fare Admin: tenant management (/api/v1/platform, tenant.all)."""
++from __future__ import annotations
++
++from zoneinfo import ZoneInfo
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field
++
++from .. import db
++from ..common import audit, envelope, times
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import blank_to_none
++from ..security.deps import require
++from ..security.permissions import resolver
++from ..security.principal import AuthPrincipal
++
++router = APIRouter(prefix="/api/v1/platform", tags=["platform"], dependencies=[Depends(require("tenant.all"))])
++TENANT_HEADER = "X-Tenant-Id"
++SELECT = ("SELECT t.id, t.code, t.name, t.status, t.timezone, t.s3_prefix, t.created_at, t.updated_at, "
++          "(SELECT COUNT(*) FROM dbo.users u WHERE u.tenant_id = t.id AND u.deleted_at IS NULL) AS users, "
++          "(SELECT COUNT(*) FROM dbo.devices d WHERE d.tenant_id = t.id AND d.deleted_at IS NULL) AS devices, "
++          "(SELECT COUNT(*) FROM dbo.drivers r WHERE r.tenant_id = t.id AND r.deleted_at IS NULL) AS drivers "
++          "FROM dbo.tenants t")
++
++
++def _require_platform(me: AuthPrincipal):
++    if not me.is_platform:
++        raise ApiException.forbidden("Only the Safe-Fare Admin can access other tenants")
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _dto(r: dict, current) -> dict:
++    return {"id": r["id"], "code": r["code"], "name": r["name"], "status": r["status"], "timezone": r["timezone"],
++            "s3Prefix": r["s3_prefix"], "users": int(r["users"]), "devices": int(r["devices"]), "drivers": int(r["drivers"]),
++            "current": r["id"] == current, "createdAt": _f(r["created_at"]), "updatedAt": _f(r["updated_at"])}
++
++
++def _load(conn, tid: int, current) -> dict:
++    r = db.one(conn, SELECT + " WHERE t.id = :i", i=tid)
++    if not r:
++        raise ApiException.not_found("Tenant")
++    return _dto(r, current)
++
++
++def _zone(value) -> str:
++    z = blank_to_none(value.strip() if value else None)
++    if z is None:
++        return "UTC"
++    try:
++        return ZoneInfo(z).key
++    except Exception:
++        raise ApiException(ErrorCode.INVALID_VALUE, f"timezone: unknown time zone '{z}'")
++
++
++def _snapshot(t: dict, copy_from=None) -> dict:
++    m = {"code": t["code"], "name": t["name"], "status": t["status"], "timezone": t["timezone"], "s3Prefix": t["s3_prefix"]}
++    if copy_from is not None:
++        m["copyRolePermissionsFromTenantId"] = copy_from
++    return m
++
++
++class CreateTenant(BaseModel):
++    code: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]{1,49}$")
++    name: str = Field(min_length=1, max_length=200)
++    timezone: str | None = Field(None, max_length=50)
++    status: str | None = Field(None, pattern=r"^(ACTIVE|SUSPENDED)$")
++    s3Prefix: str | None = Field(None, max_length=100)
++    copyRolePermissionsFromTenantId: int | None = None
++
++
++class UpdateTenant(BaseModel):
++    name: str = Field(min_length=1, max_length=200)
++    timezone: str | None = Field(None, max_length=50)
++    status: str = Field(pattern=r"^(ACTIVE|SUSPENDED|CLOSED)$")
++
++
++class SwitchTenant(BaseModel):
++    tenantId: int
++
++
++@router.get("/tenants")
++def tenants(status: str | None = Query(None, pattern=r"^(ACTIVE|SUSPENDED|CLOSED)$"),
++            me: AuthPrincipal = Depends(require("tenant.all"))):
++    _require_platform(me)
++    with db.read_only() as c:
++        rows = db.rows(c, SELECT + " WHERE (:s IS NULL OR t.status = :s) ORDER BY t.code", s=status)
++    cur = me.tenant_id_or_none()
++    return envelope.ok([_dto(r, cur) for r in rows])
++
++
++@router.get("/tenants/{tid}")
++def tenant(tid: int, me: AuthPrincipal = Depends(require("tenant.all"))):
++    _require_platform(me)
++    with db.read_only() as c:
++        return envelope.ok(_load(c, tid, me.tenant_id_or_none()))
++
++
++@router.post("/tenants")
++def create_tenant(body: CreateTenant, me: AuthPrincipal = Depends(require("tenant.all"))):
++    _require_platform(me)
++    code = body.code.strip().upper()
++    prefix = blank_to_none(body.s3Prefix.strip() if body.s3Prefix else None) or f"safefare/{code.lower()}/"
++    with db.transaction() as c:
++        if db.one(c, "SELECT id FROM dbo.tenants WHERE code = :c", c=code):
++            raise ApiException(ErrorCode.TENANT_CODE_TAKEN)
++        if db.one(c, "SELECT id FROM dbo.tenants WHERE s3_prefix = :p", p=prefix):
++            raise ApiException(ErrorCode.DUPLICATE, "S3 prefix is already used by another tenant")
++        src = body.copyRolePermissionsFromTenantId
++        if src is not None and not db.one(c, "SELECT id FROM dbo.tenants WHERE id = :i", i=src):
++            raise ApiException(ErrorCode.INVALID_REFERENCE, "copyRolePermissionsFromTenantId: tenant not found")
++        now = times.to_db(times.now())
++        tid = db.insert_returning_id(c, "tenants", {
++            "code": code, "name": body.name.strip(), "status": body.status or "ACTIVE", "s3_prefix": prefix,
++            "timezone": _zone(body.timezone), "created_at": now, "updated_at": now})
++        if src is not None:
++            db.execute(c, "INSERT INTO dbo.role_permissions (tenant_id, role_id, permission_code) "
++                          "SELECT :id, rp.role_id, rp.permission_code FROM dbo.role_permissions rp "
++                          "JOIN dbo.permissions p ON p.code = rp.permission_code AND p.scope = 'TENANT' "
++                          "WHERE rp.tenant_id = :src", id=tid, src=src)
++        else:
++            db.execute(c, "INSERT INTO dbo.role_permissions (tenant_id, role_id, permission_code) "
++                          "SELECT :id, r.role_id, p.code FROM dbo.roles r JOIN dbo.permissions p ON p.scope = 'TENANT' "
++                          "AND (p.code IN ('driver.app', 'own.data.read') OR p.code LIKE 'driver.app.%') "
++                          "WHERE r.code = 'DRIVER'", id=tid)
++        t = db.one(c, "SELECT id, code, name, status, timezone, s3_prefix FROM dbo.tenants WHERE id = :i", i=tid)
++        audit.record(c, tid, me.user_id, "TENANT_CREATE", "TENANT", tid, None, _snapshot(t, src))
++    resolver.invalidate_tenant(tid)
++    resolver.invalidate_all_roles()
++    with db.read_only() as c:
++        return envelope.created(_load(c, tid, me.tenant_id_or_none()))
++
++
++@router.put("/tenants/{tid}")
++def update_tenant(tid: int, body: UpdateTenant, me: AuthPrincipal = Depends(require("tenant.all"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        t = db.one(c, "SELECT id, code, name, status, timezone, s3_prefix FROM dbo.tenants WHERE id = :i", i=tid)
++        if not t:
++            raise ApiException.not_found("Tenant")
++        db.execute(c, "UPDATE dbo.tenants SET name = :n, timezone = :z, status = :s, updated_at = :now WHERE id = :i",
++                   n=body.name.strip(), z=_zone(body.timezone), s=body.status, now=times.to_db(times.now()), i=tid)
++        after = db.one(c, "SELECT id, code, name, status, timezone, s3_prefix FROM dbo.tenants WHERE id = :i", i=tid)
++        audit.record(c, tid, me.user_id, "TENANT_UPDATE", "TENANT", tid, _snapshot(t), _snapshot(after))
++    resolver.invalidate_tenant(tid)
++    with db.read_only() as c:
++        return envelope.ok(_load(c, tid, me.tenant_id_or_none()))
++
++
++@router.delete("/tenants/{tid}")
++def close_tenant(tid: int, me: AuthPrincipal = Depends(require("tenant.all"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        t = db.one(c, "SELECT id, code, name, status, timezone, s3_prefix FROM dbo.tenants WHERE id = :i", i=tid)
++        if not t:
++            raise ApiException.not_found("Tenant")
++        if t["status"] != "CLOSED":
++            db.execute(c, "UPDATE dbo.tenants SET status = 'CLOSED', updated_at = :now WHERE id = :i",
++                       now=times.to_db(times.now()), i=tid)
++            audit.record(c, tid, me.user_id, "TENANT_CLOSE", "TENANT", tid, _snapshot(t), {**_snapshot(t), "status": "CLOSED"})
++    resolver.invalidate_tenant(tid)
++    return envelope.ok(None)
++
++
++@router.post("/switch-tenant")
++def switch_tenant(body: SwitchTenant, me: AuthPrincipal = Depends(require("tenant.all"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        t = db.one(c, "SELECT id, code, name FROM dbo.tenants WHERE id = :i AND status = 'ACTIVE'", i=body.tenantId)
++        if not t:
++            raise ApiException(ErrorCode.INVALID_TENANT)
++        audit.record(c, t["id"], me.user_id, "TENANT_SELECT", "TENANT", t["id"], None,
++                     {"tenantCode": t["code"], "fromTenantId": str(me.tenant_id_or_none())})
++    return envelope.ok({"tenantId": t["id"], "code": t["code"], "name": t["name"], "header": TENANT_HEADER})
+diff --git a/app/modules/roles.py b/app/modules/roles.py
+new file mode 100644
+index 0000000..e1b5eb1
+--- /dev/null
++++ b/app/modules/roles.py
+@@ -0,0 +1,403 @@
++"""Global roles, the permission catalog, tenant role permissions and the role-permission menu grid."""
++from __future__ import annotations
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field, field_validator
++
++from .. import db
++from ..common import audit, envelope
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import in_clause
++from ..security.deps import require
++from ..security.permissions import resolver
++from ..security.principal import AuthPrincipal
++
++router = APIRouter(prefix="/api/v1", tags=["roles"])
++PROTECTED = {"ADMIN", "MANAGER", "OPERATOR", "DRIVER", "DISPATCHER", "VIEWER"}
++COLUMN = {"READ": "view", "CREATE": "add", "UPDATE": "edit", "DELETE": "delete"}
++
++
++# ---- helpers ---------------------------------------------------------------------------------------------
++def _perm_dto(p: dict) -> dict:
++    return {"code": p["code"], "description": p["description"], "scope": p["scope"]}
++
++
++def _load_role(conn, rid: int) -> dict:
++    r = db.one(conn, "SELECT role_id, code, description FROM dbo.roles WHERE role_id = :i", i=rid)
++    if not r:
++        raise ApiException.not_found("Role")
++    return r
++
++
++def _all_roles(conn) -> list[dict]:
++    return db.rows(conn, "SELECT role_id, code, description FROM dbo.roles ORDER BY code")
++
++
++def _require_platform(me: AuthPrincipal):
++    if not me.is_platform:
++        raise ApiException.forbidden("Only the Safe-Fare Admin can change global definitions")
++
++
++def _role_perms(me: AuthPrincipal, r: dict, tenant_id: int) -> dict:
++    codes = sorted(resolver.tenant_role_permissions(tenant_id, r["role_id"], r["code"]))
++    admin = r["code"] == "ADMIN"
++    return {"roleId": r["role_id"], "roleCode": r["code"], "tenantId": tenant_id, "fullAccess": admin,
++            "editable": (not admin) and me.has("role.permission.update"), "permissionCodes": codes}
++
++
++def _role_dto(conn, r: dict, me: AuthPrincipal) -> dict:
++    t = me.tenant_id_or_none()
++    base = {"id": r["role_id"], "code": r["code"], "description": r["description"],
++            "protectedRole": r["code"] in PROTECTED, "fullAccess": r["code"] == "ADMIN"}
++    if t is None:
++        return {**base, "tenantId": None, "permissionCodes": [], "assignable": False, "activeUsers": None}
++    codes = sorted(resolver.tenant_role_permissions(t, r["role_id"], r["code"]))
++    users = int(db.scalar(conn, "SELECT COUNT(*) FROM dbo.users WHERE role_id = :r AND tenant_id = :t AND deleted_at IS NULL",
++                          r=r["role_id"], t=t) or 0)
++    return {**base, "tenantId": t, "permissionCodes": codes, "assignable": set(me.permissions) >= set(codes),
++            "activeUsers": users}
++
++
++def _editable(conn, rid: int) -> dict:
++    r = _load_role(conn, rid)
++    if r["code"] == "ADMIN":
++        raise ApiException(ErrorCode.PROTECTED_ROLE,
++                           "ADMIN has full access within its tenant by policy; its permissions cannot be edited")
++    return r
++
++
++def _valid_codes(conn, codes) -> set[str]:
++    codes = set(codes)
++    if not codes:
++        return codes
++    frag, params = in_clause("c", sorted(codes))
++    found = {p["code"]: p for p in db.rows(conn, f"SELECT code, scope FROM dbo.permissions WHERE code IN ({frag})", **params)}
++    unknown = sorted(codes - set(found))
++    if unknown:
++        raise ApiException(ErrorCode.INVALID_REFERENCE, f"Unknown permission code: {unknown}")
++    platform = sorted(c for c, p in found.items() if p["scope"] == "PLATFORM")
++    if platform:
++        raise ApiException(ErrorCode.PLATFORM_PERMISSION,
++                           f"Platform permissions cannot be assigned to tenant roles: {platform}")
++    return codes
++
++
++def _require_held(me: AuthPrincipal, codes):
++    missing = sorted(c for c in codes if not me.has(c))
++    if missing:
++        raise ApiException.forbidden(f"You cannot grant or remove permissions you do not hold: {missing}")
++
++
++def _stored(conn, tenant_id: int, rid: int) -> set[str]:
++    return {r["permission_code"] for r in db.rows(
++        conn, "SELECT permission_code FROM dbo.role_permissions WHERE tenant_id = :t AND role_id = :r", t=tenant_id, r=rid)}
++
++
++def _write(conn, tenant_id: int, rid: int, before: set[str], after: set[str]):
++    removed, added = before - after, after - before
++    if removed:
++        frag, params = in_clause("x", sorted(removed))
++        db.execute(conn, "DELETE FROM dbo.role_permissions WHERE tenant_id = :t AND role_id = :r "
++                         f"AND permission_code IN ({frag})", t=tenant_id, r=rid, **params)
++    for code in sorted(added):
++        db.execute(conn, "INSERT INTO dbo.role_permissions (tenant_id, role_id, permission_code) VALUES (:t, :r, :c)",
++                   t=tenant_id, r=rid, c=code)
++    resolver.invalidate_role(tenant_id, rid)
++
++
++# ---- global roles ----------------------------------------------------------------------------------------
++class CreateRole(BaseModel):
++    code: str = Field(pattern=r"^[A-Z][A-Z0-9_]{1,29}$")
++    description: str = Field(min_length=1, max_length=200)
++
++
++class UpdateRole(BaseModel):
++    description: str = Field(min_length=1, max_length=200)
++
++
++class CodesBody(BaseModel):
++    permissionCodes: list[str] = Field(max_length=300)
++
++    @field_validator("permissionCodes")
++    @classmethod
++    def _nb(cls, v):
++        if any(not c.strip() for c in v):
++            raise ValueError("codes must not be blank")
++        return v
++
++
++@router.get("/roles")
++def list_roles(me: AuthPrincipal = Depends(require("role.read"))):
++    with db.read_only() as c:
++        return envelope.listing([_role_dto(c, r, me) for r in _all_roles(c)])
++
++
++@router.get("/roles/permission-matrix")
++def matrix(me: AuthPrincipal = Depends(require("role.permission.read"))):
++    t = me.require_tenant()
++    with db.read_only() as c:
++        catalog = db.rows(c, "SELECT code, description, scope FROM dbo.permissions WHERE scope = 'TENANT' ORDER BY code")
++        return envelope.ok({"tenantId": t, "permissions": [_perm_dto(p) for p in catalog],
++                            "roles": [_role_perms(me, r, t) for r in _all_roles(c)]})
++
++
++@router.get("/roles/{rid}")
++def get_role(rid: int, me: AuthPrincipal = Depends(require("role.read"))):
++    with db.read_only() as c:
++        return envelope.ok(_role_dto(c, _load_role(c, rid), me))
++
++
++@router.post("/roles")
++def create_role(body: CreateRole, me: AuthPrincipal = Depends(require("role.manage"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        if db.one(c, "SELECT role_id FROM dbo.roles WHERE code = :c", c=body.code):
++            raise ApiException(ErrorCode.ROLE_CODE_TAKEN)
++        rid = db.insert_returning_id(c, "roles", {"code": body.code, "description": body.description.strip()}, "role_id")
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "ROLE_CREATE", "ROLE", rid, None, {"code": body.code})
++        return envelope.created(_role_dto(c, _load_role(c, rid), me))
++
++
++@router.put("/roles/{rid}")
++def update_role(rid: int, body: UpdateRole, me: AuthPrincipal = Depends(require("role.manage"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        r = _load_role(c, rid)
++        db.execute(c, "UPDATE dbo.roles SET description = :d WHERE role_id = :i", d=body.description.strip(), i=rid)
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "ROLE_UPDATE", "ROLE", rid,
++                     {"description": r["description"]}, {"description": body.description.strip()})
++        return envelope.ok(_role_dto(c, _load_role(c, rid), me))
++
++
++@router.delete("/roles/{rid}")
++def delete_role(rid: int, me: AuthPrincipal = Depends(require("role.manage"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        r = _load_role(c, rid)
++        if r["code"] in PROTECTED:
++            raise ApiException(ErrorCode.PROTECTED_ROLE)
++        if int(db.scalar(c, "SELECT COUNT(*) FROM dbo.users WHERE role_id = :r", r=rid) or 0) > 0:
++            raise ApiException(ErrorCode.ROLE_IN_USE)
++        db.execute(c, "DELETE FROM dbo.role_permissions WHERE role_id = :r", r=rid)
++        db.execute(c, "DELETE FROM dbo.roles WHERE role_id = :r", r=rid)
++        resolver.invalidate_all_roles()
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "ROLE_DELETE", "ROLE", rid, {"code": r["code"]}, None)
++    return envelope.ok(None)
++
++
++# ---- tenant role permissions -----------------------------------------------------------------------------
++@router.get("/roles/{rid}/permissions")
++def role_permissions(rid: int, me: AuthPrincipal = Depends(require("role.permission.read"))):
++    t = me.require_tenant()
++    with db.read_only() as c:
++        return envelope.ok(_role_perms(me, _load_role(c, rid), t))
++
++
++def _mutate(me, rid, compute, action, check):
++    with db.transaction() as c:
++        role = _editable(c, rid)
++        t = me.require_tenant()
++        before = _stored(c, t, rid)
++        after = compute(c, before)
++        check(before, after)
++        _write(c, t, rid, before, after)
++        audit.record(c, t, me.user_id, action, "ROLE", rid, sorted(before), sorted(after))
++    resolver.invalidate_role(t, rid)       # after commit: the resolver reads through its own connection
++    return envelope.ok(_role_perms(me, role, t))
++
++
++def replace_codes(me: AuthPrincipal, rid: int, codes) -> dict:
++    """Shared by PUT /permissions and the menu grid save."""
++    return _mutate(me, rid, lambda c, before: set(_valid_codes(c, codes)), "ROLE_PERMISSIONS_REPLACE",
++                   lambda before, after: _require_held(me, (before | after) - (before & after)))
++
++
++@router.post("/roles/{rid}/permissions")
++def add_permissions(rid: int, body: CodesBody, me: AuthPrincipal = Depends(require("role.permission.create"))):
++    wanted = set(body.permissionCodes)
++
++    def compute(c, before):
++        valid = _valid_codes(c, wanted)
++        _require_held(me, valid)
++        return before | valid
++    return _mutate(me, rid, compute, "ROLE_PERMISSIONS_ADD", lambda b, a: None)
++
++
++@router.put("/roles/{rid}/permissions")
++def replace_permissions(rid: int, body: CodesBody, me: AuthPrincipal = Depends(require("role.permission.update"))):
++    return replace_codes(me, rid, body.permissionCodes)
++
++
++@router.delete("/roles/{rid}/permissions")
++def remove_permissions(rid: int, codes: list[str] = Query(..., max_length=300),
++                       me: AuthPrincipal = Depends(require("role.permission.delete"))):
++    drop = set(codes)
++
++    def compute(c, before):
++        _require_held(me, drop)
++        return before - drop
++    return _mutate(me, rid, compute, "ROLE_PERMISSIONS_REMOVE", lambda b, a: None)
++
++
++# ---- menu grid -------------------------------------------------------------------------------------------
++def _cell(code, granted, can_edit, me):
++    return {"permissionCode": code, "granted": code in granted, "editable": can_edit and me.has(code)}
++
++
++def _menus_and_ops(conn):
++    menus = db.rows(conn, "SELECT id, parent_id, menu_key, title, icon, required_permission_code, sort_order, is_active "
++                          "FROM dbo.menu_items ORDER BY sort_order, id")
++    ops = db.rows(conn, "SELECT menu_id, operation, permission_code, label FROM dbo.menu_operations "
++                        "ORDER BY menu_id, sort_order, id")
++    tenant_codes = {r["code"] for r in db.rows(conn, "SELECT code FROM dbo.permissions WHERE scope = 'TENANT'")}
++    return menus, ops, tenant_codes
++
++
++def _grid_codes(menus, ops, tenant_codes) -> set[str]:
++    active, codes = set(), set()
++    for m in menus:
++        a = m["required_permission_code"]
++        if m["is_active"] and (a is None or a in tenant_codes):
++            active.add(m["id"])
++            if a:
++                codes.add(a)
++    for o in ops:
++        if o["menu_id"] in active and o["permission_code"] in tenant_codes:
++            codes.add(o["permission_code"])
++    return codes
++
++
++def _build_grid(conn, me, role: dict) -> dict:
++    menus, ops, tenant_codes = _menus_and_ops(conn)
++    granted, can_edit = set(role["permissionCodes"]), role["editable"]
++    by_menu: dict[int, list] = {}
++    for o in ops:
++        by_menu.setdefault(o["menu_id"], []).append(o)
++    shown, rows = set(), []
++    for m in menus:
++        a = m["required_permission_code"]
++        if not m["is_active"] or (a is not None and a not in tenant_codes):
++            continue
++        access = None
++        if a:
++            access = _cell(a, granted, can_edit, me)
++            shown.add(a)
++        cells: dict[str, dict] = {}
++        actions: dict[str, list] = {}
++        for o in by_menu.get(m["id"], []):
++            code = o["permission_code"]
++            if code not in tenant_codes:
++                continue
++            shown.add(code)
++            label = o["label"]
++            row = cells.setdefault(label, {})
++            actions.setdefault(label, [])
++            col = COLUMN.get(o["operation"])
++            if col and col not in row:
++                row[col] = _cell(code, granted, can_edit, me)
++            else:
++                actions[label].append({"label": label if col is None else f"{label} ({o['operation']})",
++                                       "permissionCode": code, "granted": code in granted,
++                                       "editable": can_edit and me.has(code)})
++        resources = [{"label": lb, "view": r.get("view"), "add": r.get("add"), "edit": r.get("edit"),
++                      "delete": r.get("delete"), "actions": actions[lb]} for lb, r in cells.items()]
++        rows.append({"menuId": m["id"], "menuKey": m["menu_key"], "title": m["title"], "icon": m["icon"],
++                     "parentId": m["parent_id"], "sortOrder": m["sort_order"], "access": access, "resources": resources})
++    return {"tenantId": role["tenantId"], "roleId": role["roleId"], "roleCode": role["roleCode"],
++            "fullAccess": role["fullAccess"], "editable": can_edit, "menus": rows,
++            "otherPermissionCodes": sorted(granted - shown)}
++
++
++@router.get("/roles/{rid}/menu-permissions")
++def menu_grid(rid: int, me: AuthPrincipal = Depends(require("role.permission.read"))):
++    t = me.require_tenant()
++    with db.read_only() as c:
++        return envelope.ok(_build_grid(c, me, _role_perms(me, _load_role(c, rid), t)))
++
++
++@router.put("/roles/{rid}/menu-permissions")
++def save_menu_grid(rid: int, body: CodesBody, me: AuthPrincipal = Depends(require("role.permission.update"))):
++    t = me.require_tenant()
++    with db.read_only() as c:
++        current = _role_perms(me, _load_role(c, rid), t)
++        grid = _grid_codes(*_menus_and_ops(c))
++    ticked = set(body.permissionCodes)
++    outside = sorted(ticked - grid)
++    if outside:
++        raise ApiException(ErrorCode.INVALID_VALUE,
++                           f"Not a checkbox of the menu grid: {outside} (use /roles/{{id}}/permissions for these)")
++    after = (set(current["permissionCodes"]) - grid) | ticked
++    replace_codes(me, rid, after)
++    with db.read_only() as c:
++        return envelope.ok(_build_grid(c, me, _role_perms(me, _load_role(c, rid), t)))
++
++
++# ---- permission catalog ----------------------------------------------------------------------------------
++class CreatePermission(BaseModel):
++    code: str = Field(max_length=60, pattern=r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$")
++    description: str = Field(min_length=1, max_length=200)
++    scope: str = Field(pattern=r"^(TENANT|PLATFORM)$")
++
++
++class UpdatePermission(BaseModel):
++    description: str = Field(min_length=1, max_length=200)
++    scope: str = Field(pattern=r"^(TENANT|PLATFORM)$")
++
++
++@router.get("/permissions")
++def permissions(me: AuthPrincipal = Depends(require("role.permission.read", "permission.manage"))):
++    where = "" if me.is_platform else " WHERE scope = 'TENANT'"
++    with db.read_only() as c:
++        return envelope.listing([_perm_dto(p) for p in db.rows(
++            c, "SELECT code, description, scope FROM dbo.permissions" + where + " ORDER BY code")])
++
++
++@router.post("/permissions")
++def create_permission(body: CreatePermission, me: AuthPrincipal = Depends(require("permission.manage"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        if db.one(c, "SELECT code FROM dbo.permissions WHERE code = :c", c=body.code):
++            raise ApiException(ErrorCode.PERMISSION_CODE_TAKEN)
++        db.execute(c, "INSERT INTO dbo.permissions (code, description, scope) VALUES (:c, :d, :s)",
++                   c=body.code, d=body.description.strip(), s=body.scope)
++        resolver.invalidate_catalog()
++        dto = {"code": body.code, "description": body.description.strip(), "scope": body.scope}
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "PERMISSION_CREATE", "PERMISSION", body.code, None, dto)
++        return envelope.created(dto)
++
++
++@router.put("/permissions/{code}")
++def update_permission(code: str, body: UpdatePermission, me: AuthPrincipal = Depends(require("permission.manage"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        p = db.one(c, "SELECT code, description, scope FROM dbo.permissions WHERE code = :c", c=code)
++        if not p:
++            raise ApiException.not_found("Permission")
++        db.execute(c, "UPDATE dbo.permissions SET description = :d, scope = :s WHERE code = :c",
++                   d=body.description.strip(), s=body.scope, c=code)
++        if body.scope == "PLATFORM":
++            db.execute(c, "DELETE FROM dbo.role_permissions WHERE permission_code = :c", c=code)
++            resolver.invalidate_all_roles()
++        resolver.invalidate_catalog()
++        dto = {"code": code, "description": body.description.strip(), "scope": body.scope}
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "PERMISSION_UPDATE", "PERMISSION", code, _perm_dto(p), dto)
++        return envelope.ok(dto)
++
++
++@router.delete("/permissions/{code}")
++def delete_permission(code: str, me: AuthPrincipal = Depends(require("permission.manage"))):
++    _require_platform(me)
++    with db.transaction() as c:
++        p = db.one(c, "SELECT code, description, scope FROM dbo.permissions WHERE code = :c", c=code)
++        if not p:
++            raise ApiException.not_found("Permission")
++        uses = int(db.scalar(c, "SELECT (SELECT COUNT(*) FROM dbo.role_permissions WHERE permission_code = :c) "
++                                "+ (SELECT COUNT(*) FROM dbo.menu_items WHERE required_permission_code = :c) "
++                                "+ (SELECT COUNT(*) FROM dbo.menu_operations WHERE permission_code = :c)", c=code) or 0)
++        if uses > 0:
++            raise ApiException(ErrorCode.RESOURCE_IN_USE,
++                               "Permission is assigned to roles or used by menus; remove those first")
++        db.execute(c, "DELETE FROM dbo.permissions WHERE code = :c", c=code)
++        resolver.invalidate_catalog()
++        audit.record(c, me.tenant_id_or_none(), me.user_id, "PERMISSION_DELETE", "PERMISSION", code, _perm_dto(p), None)
++    return envelope.ok(None)
+diff --git a/app/modules/users.py b/app/modules/users.py
+new file mode 100644
+index 0000000..38a9ac6
+--- /dev/null
++++ b/app/modules/users.py
+@@ -0,0 +1,291 @@
++"""User administration (/api/v1/users): list/tree/get/create/update/status/password reset/unlock/delete."""
++from __future__ import annotations
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field, field_validator
++
++from .. import db
++from ..common import audit, envelope, paging, times
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import blank_to_none
++from ..security import passwords
++from ..security.deps import require
++from ..security.permissions import resolver
++from ..security.principal import AuthPrincipal
++from . import auth
++
++router = APIRouter(prefix="/api/v1/users", tags=["users"])
++PHONE = r"^[+0-9 ()-]{5,30}$"
++LOCALE = r"^[a-z]{2}(_[A-Z]{2})?$"
++EMAIL = r"^[^@\s]+@[^@\s]+$"
++SORTS = {"displayName": "u.display_name", "email": "u.email", "createdAt": "u.created_at", "lastLoginAt": "u.last_login_at"}
++
++SELECT = ("SELECT u.id, u.tenant_id, u.display_name, u.email, u.phone, u.status, u.role_id, r.code AS role_code, "
++          "r.description AS role_description, u.parent_user_id, u.locale, u.timezone, u.failed_login_count, u.locked_until, "
++          "u.last_login_at, u.created_at, u.updated_at FROM dbo.users u JOIN dbo.roles r ON r.role_id = u.role_id")
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _locked(u: dict) -> bool:
++    lu = times.as_utc(u["locked_until"])
++    return lu is not None and lu > times.now()
++
++
++def _role(u: dict) -> dict:
++    return {"id": u["role_id"], "code": u["role_code"], "description": u["role_description"]}
++
++
++def _summary(u: dict) -> dict:
++    return {"id": u["id"], "displayName": u["display_name"], "email": u["email"], "phone": u["phone"], "status": u["status"],
++            "role": _role(u), "parentUserId": u["parent_user_id"], "locked": _locked(u),
++            "lastLoginAt": _f(u["last_login_at"]), "createdAt": _f(u["created_at"])}
++
++
++def _detail(u: dict) -> dict:
++    return {"id": u["id"], "displayName": u["display_name"], "email": u["email"], "phone": u["phone"], "status": u["status"],
++            "role": _role(u), "parentUserId": u["parent_user_id"], "locked": _locked(u), "locale": u["locale"],
++            "timezone": u["timezone"], "failedLoginCount": u["failed_login_count"], "lockedUntil": _f(u["locked_until"]),
++            "lastLoginAt": _f(u["last_login_at"]), "createdAt": _f(u["created_at"]), "updatedAt": _f(u["updated_at"])}
++
++
++def _load(conn, me: AuthPrincipal, uid: int) -> dict:
++    u = db.one(conn, SELECT + " WHERE (:t = 0 OR u.tenant_id = :t) AND u.id = :id AND u.deleted_at IS NULL",
++               t=me.tenant_id, id=uid)
++    if not u:
++        raise ApiException.not_found("User")
++    return u
++
++
++def _role_perms(me: AuthPrincipal, role_id: int, role_code: str) -> frozenset[str]:
++    return resolver.tenant_role_permissions(me.tenant_id, role_id, role_code)
++
++
++def _manageable(conn, me: AuthPrincipal, uid: int) -> dict:
++    u = _load(conn, me, uid)
++    if not set(me.permissions) >= set(_role_perms(me, u["role_id"], u["role_code"])):
++        raise ApiException.forbidden("You cannot change a user whose role has permissions you do not hold")
++    return u
++
++
++def _assignable_role(conn, me: AuthPrincipal, role_id: int) -> dict:
++    r = db.one(conn, "SELECT role_id, code, description FROM dbo.roles WHERE role_id = :i", i=role_id)
++    if not r:
++        raise ApiException(ErrorCode.INVALID_REFERENCE, "Role does not exist")
++    if not set(me.permissions) >= set(_role_perms(me, r["role_id"], r["code"])):
++        raise ApiException.forbidden("You cannot assign a role with permissions you do not hold")
++    return r
++
++
++def _snapshot(u: dict) -> dict:
++    return {"displayName": u["display_name"], "email": u["email"], "phone": u["phone"], "roleCode": u["role_code"],
++            "parentUserId": u["parent_user_id"], "status": u["status"]}
++
++
++def _require_contact(email, phone):
++    if email is None and phone is None:
++        raise ApiException(ErrorCode.CONTACT_REQUIRED)
++
++
++def _not_self(me, u, message):
++    if u["id"] == me.user_id:
++        raise ApiException(ErrorCode.OPERATION_NOT_ALLOWED, message)
++
++
++@router.get("")
++def list_users(keyword: str | None = None, status: str | None = None, roleId: int | None = None,
++               parentUserId: int | None = None, pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++               sort: str | None = None, me: AuthPrincipal = Depends(require("user.read"))):
++    if status is not None and status not in ("ACTIVE", "INVITED", "DISABLED"):
++        raise ApiException(ErrorCode.INVALID_VALUE, "status must be ACTIVE, INVITED or DISABLED")
++    like = blank_to_none(keyword.strip().lower() if keyword else None)
++    like = None if like is None else f"%{like}%"
++    order = paging.sort_clause(sort, SORTS, "u.display_name ASC")
++    where = (" WHERE (:t = 0 OR u.tenant_id = :t) AND u.deleted_at IS NULL AND (:st IS NULL OR u.status = :st) "
++             "AND (:role IS NULL OR u.role_id = :role) AND (:par IS NULL OR u.parent_user_id = :par) "
++             "AND (:kw IS NULL OR LOWER(u.display_name) LIKE :kw OR LOWER(u.email) LIKE :kw OR u.phone LIKE :kw)")
++    p = {"t": me.tenant_id, "st": status, "role": roleId, "par": parentUserId, "kw": like}
++    with db.read_only() as c:
++        total = int(db.scalar(c, "SELECT COUNT(*) FROM dbo.users u" + where, **p) or 0)
++        rows = db.rows(c, SELECT + where + " " + db.page_clause(c.dialect.name, f"{order}, u.id",
++                                                                paging.offset(pageNumber, pageSize), pageSize), **p)
++    return envelope.page([_summary(u) for u in rows], total)
++
++
++@router.get("/tree")
++def tree(me: AuthPrincipal = Depends(require("user.read"))):
++    with db.read_only() as c:
++        users = db.rows(c, SELECT + " WHERE (:t = 0 OR u.tenant_id = :t) AND u.deleted_at IS NULL ORDER BY u.display_name",
++                        t=me.tenant_id)
++    nodes = {u["id"]: {"id": u["id"], "displayName": u["display_name"], "roleCode": u["role_code"], "status": u["status"],
++                       "children": []} for u in users}
++    roots = []
++    for u in users:
++        parent = nodes.get(u["parent_user_id"]) if u["parent_user_id"] is not None else None
++        (parent["children"] if parent else roots).append(nodes[u["id"]])
++    return envelope.listing(roots)
++
++
++@router.get("/{uid}")
++def get_user(uid: int, me: AuthPrincipal = Depends(require("user.read"))):
++    with db.read_only() as c:
++        return envelope.ok(_detail(_load(c, me, uid)))
++
++
++class CreateUser(BaseModel):
++    displayName: str = Field(min_length=1, max_length=150)
++    email: str | None = Field(None, max_length=320, pattern=EMAIL)
++    phone: str | None = Field(None, pattern=PHONE)
++    password: str = Field(max_length=72)
++    roleId: int
++    parentUserId: int | None = None
++    locale: str | None = Field(None, pattern=LOCALE)
++    timezone: str | None = Field(None, max_length=50)
++
++    @field_validator("displayName")
++    @classmethod
++    def _n(cls, v):
++        if not v.strip():
++            raise ValueError("must not be blank")
++        return v
++
++
++class UpdateUser(BaseModel):
++    displayName: str = Field(min_length=1, max_length=150)
++    email: str | None = Field(None, max_length=320, pattern=EMAIL)
++    phone: str | None = Field(None, pattern=PHONE)
++    roleId: int
++    parentUserId: int | None = None
++    locale: str | None = Field(None, pattern=LOCALE)
++    timezone: str | None = Field(None, max_length=50)
++
++
++class StatusBody(BaseModel):
++    status: str
++
++    @field_validator("status")
++    @classmethod
++    def _s(cls, v):
++        if v not in ("ACTIVE", "DISABLED"):
++            raise ValueError("status must be ACTIVE or DISABLED")
++        return v
++
++
++class PasswordReset(BaseModel):
++    newPassword: str = Field(max_length=72)
++
++
++@router.post("")
++def create_user(body: CreateUser, me: AuthPrincipal = Depends(require("user.create"))):
++    t = me.require_tenant()
++    email, phone = blank_to_none(body.email.strip() if body.email else None), blank_to_none(body.phone.strip() if body.phone else None)
++    _require_contact(email, phone)
++    passwords.check_policy(body.password, email, phone)
++    with db.transaction() as c:
++        role = _assignable_role(c, me, body.roleId)
++        parent = body.parentUserId if body.parentUserId is not None else (None if me.is_platform else me.user_id)
++        if parent is not None:
++            _load(c, me, parent)
++        now = times.to_db(times.now())
++        uid = db.insert_returning_id(c, "users", {
++            "tenant_id": t, "display_name": body.displayName.strip(), "email": email, "phone": phone,
++            "role_id": role["role_id"], "parent_user_id": parent, "locale": body.locale or "en",
++            "timezone": body.timezone, "password_hash": passwords.hash_password(body.password), "status": "ACTIVE",
++            "failed_login_count": 0, "created_at": now, "updated_at": now})
++        u = _load(c, me, uid)
++        audit.record(c, t, me.user_id, "USER_CREATE", "USER", uid, None, _snapshot(u))
++        return envelope.created(_detail(u))
++
++
++def _validate_parent(conn, me, user, parent_id):
++    if parent_id is None:
++        return
++    seen, cur = set(), parent_id
++    while cur is not None:
++        if cur == user["id"] or cur in seen:
++            raise ApiException(ErrorCode.INVALID_PARENT, "Parent would create a cycle")
++        seen.add(cur)
++        p = db.one(conn, "SELECT id, parent_user_id FROM dbo.users WHERE (:t = 0 OR tenant_id = :t) AND id = :i "
++                         "AND deleted_at IS NULL", t=me.tenant_id, i=cur)
++        if not p:
++            raise ApiException(ErrorCode.INVALID_PARENT, "Parent user does not exist")
++        cur = p["parent_user_id"]
++
++
++@router.put("/{uid}")
++def update_user(uid: int, body: UpdateUser, me: AuthPrincipal = Depends(require("user.update"))):
++    email, phone = blank_to_none(body.email.strip() if body.email else None), blank_to_none(body.phone.strip() if body.phone else None)
++    _require_contact(email, phone)
++    with db.transaction() as c:
++        u = _manageable(c, me, uid)
++        before = _snapshot(u)
++        role_id = u["role_id"]
++        if role_id != body.roleId:
++            if u["id"] == me.user_id:
++                raise ApiException(ErrorCode.OPERATION_NOT_ALLOWED, "You cannot change your own role")
++            role_id = _assignable_role(c, me, body.roleId)["role_id"]
++            resolver.invalidate_user(uid)
++        parent = u["parent_user_id"]
++        if parent != body.parentUserId:
++            _validate_parent(c, me, u, body.parentUserId)
++            parent = body.parentUserId
++        db.execute(c, "UPDATE dbo.users SET display_name = :n, email = :e, phone = :p, role_id = :r, parent_user_id = :par, "
++                      "locale = COALESCE(:loc, locale), timezone = :tz, updated_at = :now WHERE id = :id",
++                   n=body.displayName.strip(), e=email, p=phone, r=role_id, par=parent, loc=body.locale, tz=body.timezone,
++                   now=times.to_db(times.now()), id=uid)
++        after = _load(c, me, uid)
++        audit.record(c, u["tenant_id"], me.user_id, "USER_UPDATE", "USER", uid, before, _snapshot(after))
++        return envelope.ok(_detail(after))
++
++
++@router.patch("/{uid}/status")
++def set_status(uid: int, body: StatusBody, me: AuthPrincipal = Depends(require("user.update"))):
++    with db.transaction() as c:
++        u = _manageable(c, me, uid)
++        _not_self(me, u, "You cannot change your own status")
++        db.execute(c, "UPDATE dbo.users SET status = :s, updated_at = :now WHERE id = :id", s=body.status,
++                   now=times.to_db(times.now()), id=uid)
++        resolver.invalidate_user(uid)
++        if body.status == "DISABLED":
++            auth.revoke_all(c, uid, None)
++        audit.record(c, u["tenant_id"], me.user_id, "USER_STATUS", "USER", uid, None, {"status": body.status})
++        return envelope.ok(_detail(_load(c, me, uid)))
++
++
++@router.post("/{uid}/password")
++def reset_password(uid: int, body: PasswordReset, me: AuthPrincipal = Depends(require("user.update"))):
++    with db.transaction() as c:
++        u = _manageable(c, me, uid)
++        passwords.check_policy(body.newPassword, u["email"], u["phone"])
++        db.execute(c, "UPDATE dbo.users SET password_hash = :h, failed_login_count = 0, locked_until = NULL, updated_at = :now "
++                      "WHERE id = :id", h=passwords.hash_password(body.newPassword), now=times.to_db(times.now()), id=uid)
++        auth.revoke_all(c, uid, None)
++        audit.record(c, u["tenant_id"], me.user_id, "USER_PASSWORD_RESET", "USER", uid, None, None)
++    return envelope.ok(None)
++
++
++@router.post("/{uid}/unlock")
++def unlock(uid: int, me: AuthPrincipal = Depends(require("user.update"))):
++    with db.transaction() as c:
++        u = _manageable(c, me, uid)
++        db.execute(c, "UPDATE dbo.users SET failed_login_count = 0, locked_until = NULL WHERE id = :id", id=uid)
++        audit.record(c, u["tenant_id"], me.user_id, "USER_UNLOCK", "USER", uid, None, None)
++        return envelope.ok(_detail(_load(c, me, uid)))
++
++
++@router.delete("/{uid}")
++def delete_user(uid: int, me: AuthPrincipal = Depends(require("user.delete"))):
++    with db.transaction() as c:
++        u = _manageable(c, me, uid)
++        _not_self(me, u, "You cannot delete yourself")
++        if int(db.scalar(c, "SELECT COUNT(*) FROM dbo.users WHERE (:t = 0 OR tenant_id = :t) AND parent_user_id = :p "
++                            "AND deleted_at IS NULL", t=me.tenant_id, p=uid) or 0) > 0:
++            raise ApiException(ErrorCode.USER_HAS_SUBUSERS)
++        db.execute(c, "UPDATE dbo.users SET deleted_at = :now, status = 'DISABLED' WHERE id = :id",
++                   now=times.to_db(times.now()), id=uid)
++        resolver.invalidate_user(uid)
++        auth.revoke_all(c, uid, None)
++        audit.record(c, u["tenant_id"], me.user_id, "USER_DELETE", "USER", uid, _snapshot(u), None)
++    return envelope.ok(None)
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 2a99e3a..2271873 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -20,7 +20,7 @@ get_settings.cache_clear()
+ 
+ DDL = """
+ CREATE TABLE dbo.tenants (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, name TEXT, status TEXT DEFAULT 'ACTIVE',
+-  s3_prefix TEXT, timezone TEXT DEFAULT 'UTC');
++  s3_prefix TEXT, timezone TEXT DEFAULT 'UTC', created_at TIMESTAMP, updated_at TIMESTAMP);
+ CREATE TABLE dbo.roles (role_id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, description TEXT);
+ CREATE TABLE dbo.permissions (code TEXT PRIMARY KEY, description TEXT, scope TEXT);
+ CREATE TABLE dbo.role_permissions (tenant_id INTEGER, role_id INTEGER, permission_code TEXT);
+diff --git a/tests/test_admin_platform.py b/tests/test_admin_platform.py
+new file mode 100644
+index 0000000..536d334
+--- /dev/null
++++ b/tests/test_admin_platform.py
+@@ -0,0 +1,71 @@
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app import db
++from app.common import times
++from app.main import create_app
++from app.security import tokens
++from tests.test_monitor import headers
++
++B = "/safe-fare/api/v1"
++
++
++def _platform_headers(perms):
++    with db.transaction() as c:
++        c.execute(text("INSERT INTO dbo.users (tenant_id, email, display_name, password_hash, role_id) "
++                       "VALUES (NULL, 'root@sf.test', 'Root', 'x', 1)"))
++        uid = c.execute(text("SELECT id FROM dbo.users WHERE email = 'root@sf.test'")).scalar()
++    tok = tokens.issue_access_token(uid, None, "ADMIN", perms, times.now())
++    return {"Authorization": f"Bearer {tok}"}
++
++
++def test_menus_admin_and_audit(seeded):
++    with db.transaction() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('menu.manage','','PLATFORM'), ('audit.read','','TENANT'), ('tenant.all','','PLATFORM')"))
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    assert cl.get(f"{B}/menus", headers=h).status_code == 403           # tenant admin lacks menu.manage
++    ph = _platform_headers(["menu.manage", "tenant.all", "audit.read"])
++    tree = cl.get(f"{B}/menus", headers=ph).json()["data"]
++    assert [m["menuKey"] for m in tree] == ["devices", "admin"]
++    new = {"menuKey": "fleet.x", "title": "X", "routePath": "/x", "parentId": 1}
++    r = cl.post(f"{B}/menus", json=new, headers=ph)
++    assert r.status_code == 201, r.text
++    mid = r.json()["data"]["id"]
++    assert cl.put(f"{B}/menus/1", json={**new, "menuKey": "devices", "parentId": mid}, headers=ph).status_code == 400  # cycle
++    assert cl.put(f"{B}/menus/{mid}", json={**new, "requiredPermissionCode": "zzz"}, headers=ph).status_code == 400
++    assert cl.delete(f"{B}/menus/1", headers=ph).status_code == 409      # has child
++    assert cl.delete(f"{B}/menus/{mid}", headers=ph).status_code == 200
++    # audit rows were written; tenant admin reads its own tenant's
++    with db.transaction() as c:
++        from app.common import audit
++        audit.record(c, 1, 1, "USER_CREATE", "USER", 5, None, {"a": 1})
++    h2 = headers(cl)
++    a = cl.get(f"{B}/audit-logs?action=USER_", headers=h2).json()
++    assert a["total"] == 1 and a["data"][0]["after"] == {"a": 1} and a["data"][0]["actorName"] == "Admin"
++    assert cl.get(f"{B}/audit-logs?action=MENU_", headers=h2).json()["total"] == 0   # platform rows have no tenant
++
++
++def test_platform_tenants(seeded):
++    with db.transaction() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('tenant.all','','PLATFORM')"))
++    cl = TestClient(create_app(start_pollers=False))
++    ph = _platform_headers(["tenant.all"])
++    assert cl.get(f"{B}/platform/tenants", headers=headers(cl)).status_code == 403
++    r = cl.post(f"{B}/platform/tenants", json={"code": "beta-1", "name": "Beta", "timezone": "Asia/Kolkata"}, headers=ph)
++    assert r.status_code == 201, r.text
++    d = r.json()["data"]
++    assert d["code"] == "BETA-1" and d["s3Prefix"] == "safefare/beta-1/" and d["timezone"] == "Asia/Kolkata"
++    assert cl.post(f"{B}/platform/tenants", json={"code": "BETA-1", "name": "B"}, headers=ph).status_code == 409
++    assert cl.post(f"{B}/platform/tenants", json={"code": "gam", "name": "G", "timezone": "Mars/Base"},
++                   headers=ph).status_code == 400
++    tid = d["id"]
++    u = cl.put(f"{B}/platform/tenants/{tid}", json={"name": "Beta2", "status": "SUSPENDED"}, headers=ph).json()["data"]
++    assert u["status"] == "SUSPENDED" and u["timezone"] == "UTC"
++    assert cl.post(f"{B}/platform/switch-tenant", json={"tenantId": tid}, headers=ph).status_code == 400   # not ACTIVE
++    sw = cl.post(f"{B}/platform/switch-tenant", json={"tenantId": 1}, headers=ph).json()["data"]
++    assert sw["header"] == "X-Tenant-Id" and sw["code"] == "ACME"
++    assert cl.get(f"{B}/platform/tenants?status=SUSPENDED", headers=ph).json()["data"][0]["id"] == tid
++    assert cl.delete(f"{B}/platform/tenants/{tid}", headers=ph).status_code == 200
++    assert cl.get(f"{B}/platform/tenants/{tid}", headers=ph).json()["data"]["status"] == "CLOSED"
++    assert cl.get(f"{B}/platform/tenants/999", headers=ph).status_code == 404
+diff --git a/tests/test_roles.py b/tests/test_roles.py
+new file mode 100644
+index 0000000..88a4acf
+--- /dev/null
++++ b/tests/test_roles.py
+@@ -0,0 +1,45 @@
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app import db
++from app.main import create_app
++from tests.test_monitor import headers
++
++B = "/safe-fare/api/v1"
++
++
++def test_roles_permissions_and_grid(seeded):
++    with db.transaction() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('role.read','','TENANT'), ('role.permission.read','','TENANT'), "
++                       "('role.permission.update','','TENANT'), ('role.permission.create','','TENANT'), "
++                       "('role.permission.delete','','TENANT'), ('role.manage','','PLATFORM'), ('x.plat','','PLATFORM')"))
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    roles = cl.get(f"{B}/roles", headers=h).json()["data"]
++    viewer = next(r for r in roles if r["code"] == "VIEWER")
++    assert next(r for r in roles if r["code"] == "ADMIN")["fullAccess"] is True
++    vid = viewer["id"]
++    assert cl.post(f"{B}/roles", json={"code": "X1", "description": "d"}, headers=h).status_code == 403
++    # add / replace / remove
++    r = cl.post(f"{B}/roles/{vid}/permissions", json={"permissionCodes": ["device.read", "device.write"]}, headers=h)
++    assert r.json()["data"]["permissionCodes"] == ["device.read", "device.write"]
++    assert cl.post(f"{B}/roles/{vid}/permissions", json={"permissionCodes": ["nope"]}, headers=h).status_code == 400
++    assert cl.post(f"{B}/roles/{vid}/permissions", json={"permissionCodes": ["x.plat"]}, headers=h).status_code == 409
++    r = cl.put(f"{B}/roles/{vid}/permissions", json={"permissionCodes": ["device.read"]}, headers=h)
++    assert r.json()["data"]["permissionCodes"] == ["device.read"]
++    r = cl.delete(f"{B}/roles/{vid}/permissions?codes=device.read", headers=h)
++    assert r.json()["data"]["permissionCodes"] == []
++    admin = next(r for r in roles if r["code"] == "ADMIN")["id"]
++    assert cl.put(f"{B}/roles/{admin}/permissions", json={"permissionCodes": []}, headers=h).status_code == 409
++    m = cl.get(f"{B}/roles/permission-matrix", headers=h).json()["data"]
++    assert m["tenantId"] == 1 and {x["code"] for x in m["permissions"]} >= {"device.read"}
++    # menu grid
++    g = cl.get(f"{B}/roles/{vid}/menu-permissions", headers=h).json()["data"]
++    assert g["roleCode"] == "VIEWER" and g["menus"]
++    assert cl.put(f"{B}/roles/{vid}/menu-permissions", json={"permissionCodes": ["not.on.grid"]}, headers=h).status_code == 400
++    code = g["menus"][0]["access"]["permissionCode"]
++    g2 = cl.put(f"{B}/roles/{vid}/menu-permissions", json={"permissionCodes": [code]}, headers=h).json()["data"]
++    assert g2["menus"][0]["access"]["granted"] is True
++    # catalog
++    cat = cl.get(f"{B}/permissions", headers=h).json()["data"]
++    assert all(p["scope"] == "TENANT" for p in cat)
+diff --git a/tests/test_users.py b/tests/test_users.py
+new file mode 100644
+index 0000000..f918951
+--- /dev/null
++++ b/tests/test_users.py
+@@ -0,0 +1,41 @@
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app import db
++from app.main import create_app
++from tests.test_monitor import headers
++
++B = "/safe-fare/api/v1/users"
++
++
++def _setup(seeded):
++    with db.transaction() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('user.read','','TENANT'), ('user.create','','TENANT'), "
++                       "('user.update','','TENANT'), ('user.delete','','TENANT')"))
++    cl = TestClient(create_app(start_pollers=False))
++    return cl, headers(cl)
++
++
++def test_user_lifecycle(seeded):
++    cl, h = _setup(seeded)
++    body = {"displayName": "Dina", "email": "dina@acme.test", "password": "Abcd1234xyz", "roleId": 2}
++    assert cl.post(B, json={**body, "email": None}, headers=h).status_code == 400   # contact required
++    assert cl.post(B, json={**body, "password": "short"}, headers=h).status_code == 400
++    r = cl.post(B, json=body, headers=h)
++    assert r.status_code == 201, r.text
++    uid = r.json()["data"]["id"]
++    assert r.json()["data"]["role"]["code"] == "VIEWER" and r.json()["data"]["parentUserId"] == 1
++    lst = cl.get(f"{B}?keyword=dina", headers=h).json()
++    assert lst["total"] == 1 and lst["data"][0]["locked"] is False
++    tree = cl.get(f"{B}/tree", headers=h).json()["data"]
++    assert tree[0]["children"][0]["displayName"] == "Dina"
++    upd = {"displayName": "Dina K", "email": "dina@acme.test", "roleId": 2, "parentUserId": None}
++    assert cl.put(f"{B}/{uid}", json=upd, headers=h).json()["data"]["displayName"] == "Dina K"
++    assert cl.put(f"{B}/{uid}", json={**upd, "parentUserId": uid}, headers=h).status_code == 400   # cycle
++    assert cl.patch(f"{B}/{uid}/status", json={"status": "DISABLED"}, headers=h).json()["data"]["status"] == "DISABLED"
++    assert cl.patch(f"{B}/1/status", json={"status": "DISABLED"}, headers=h).status_code == 409    # self
++    assert cl.post(f"{B}/{uid}/password", json={"newPassword": "Zzzz9999xyz"}, headers=h).status_code == 200
++    assert cl.post(f"{B}/{uid}/unlock", headers=h).status_code == 200
++    assert cl.delete(f"{B}/1", headers=h).status_code == 409
++    assert cl.delete(f"{B}/{uid}", headers=h).status_code == 200
++    assert cl.get(f"{B}/{uid}", headers=h).status_code == 404
+-- 
+2.43.0
+

@@ -20,7 +20,7 @@ get_settings.cache_clear()
 
 DDL = """
 CREATE TABLE dbo.tenants (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, name TEXT, status TEXT DEFAULT 'ACTIVE',
-  s3_prefix TEXT, timezone TEXT DEFAULT 'UTC');
+  s3_prefix TEXT, timezone TEXT DEFAULT 'UTC', created_at TIMESTAMP, updated_at TIMESTAMP);
 CREATE TABLE dbo.roles (role_id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT, description TEXT);
 CREATE TABLE dbo.permissions (code TEXT PRIMARY KEY, description TEXT, scope TEXT);
 CREATE TABLE dbo.role_permissions (tenant_id INTEGER, role_id INTEGER, permission_code TEXT);
