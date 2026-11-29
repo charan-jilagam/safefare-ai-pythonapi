@@ -90,6 +90,25 @@ def poll_alarms() -> None:
                 _alarms_fetched_until[key] = to
 
 
+def poll_trips() -> None:
+    from ..common import times
+    from ..modules import devices_repo, trip_builder
+    request_id_var.set("poll-trips")
+    floor = times.now() - get_settings().td("polling_trip_lookback")
+    for tenant_id in tenants_with_vendor():
+        try:
+            with db.read_only() as c:
+                linked = devices_repo.linked(devices_repo.find_all_active(c, tenant_id))
+        except Exception as e:
+            log.warning("Trip poll failed for tenant %s: %s", tenant_id, e)
+            continue
+        for d in linked:
+            try:
+                trip_builder.build(tenant_id, d, floor)
+            except Exception as e:
+                log.warning("Trip poll failed for device %s of tenant %s: %s", d["id"], tenant_id, e)
+
+
 class Pollers:
     """One daemon thread per job so a slow job never delays another (Spring used a 5-thread scheduler)."""
 
@@ -111,7 +130,8 @@ class Pollers:
     def start(self) -> None:
         s = get_settings()
         jobs = [("realtime", s.td("polling_realtime_interval").total_seconds(), poll_realtime),
-                ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms)]
+                ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms),
+                ("trips", s.td("polling_trip_interval").total_seconds(), poll_trips)]
         for name, interval, fn in jobs:
             t = threading.Thread(target=self._loop, args=(name, interval, fn), name=f"poll-{name}", daemon=True)
             t.start()

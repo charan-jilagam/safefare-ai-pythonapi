@@ -1,0 +1,1679 @@
+From 91cd3f64d4859782818d78ad4e36c3409f1e387b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 01:04:10 +0530
+Subject: [PATCH] Add track playback, geofences + events, alarm rules, trips +
+ trip builder + trip poller
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018vXEMcKhD5t6J2xfTSqdBE
+---
+ PORTING_STATUS.md           |   7 +-
+ app/main.py                 |   4 +-
+ app/modules/alarm_rules.py  | 197 ++++++++++++++
+ app/modules/geofences.py    | 519 ++++++++++++++++++++++++++++++++++++
+ app/modules/track.py        | 121 +++++++++
+ app/modules/trip_builder.py | 170 ++++++++++++
+ app/modules/trips.py        | 215 +++++++++++++++
+ app/polling/scheduler.py    |  22 +-
+ tests/conftest.py           |  20 ++
+ tests/test_alarm_rules.py   |  38 +++
+ tests/test_geofences.py     |  72 +++++
+ tests/test_track.py         |  36 +++
+ tests/test_trip_builder.py  |  50 ++++
+ tests/test_trips.py         |  49 ++++
+ 14 files changed, 1514 insertions(+), 6 deletions(-)
+ create mode 100644 app/modules/alarm_rules.py
+ create mode 100644 app/modules/geofences.py
+ create mode 100644 app/modules/track.py
+ create mode 100644 app/modules/trip_builder.py
+ create mode 100644 app/modules/trips.py
+ create mode 100644 tests/test_alarm_rules.py
+ create mode 100644 tests/test_geofences.py
+ create mode 100644 tests/test_track.py
+ create mode 100644 tests/test_trip_builder.py
+ create mode 100644 tests/test_trips.py
+
+diff --git a/PORTING_STATUS.md b/PORTING_STATUS.md
+index adca9c6..449d9a3 100644
+--- a/PORTING_STATUS.md
++++ b/PORTING_STATUS.md
+@@ -8,17 +8,18 @@
+ | Auth: login / refresh (rotation + reuse detection) / logout, lockout | auth/* | ✅ done |
+ | /me: profile, password, menus, permissions, preferences | user/Me*, menu/Screen* | ✅ done |
+ | Realtime monitor (3.1) + realtime poller | monitor/MonitorService, polling | ✅ done |
+-| Track playback (3.2) | monitor/TrackService | ⏳ next |
++| Track playback (3.2) | monitor/TrackService | ✅ done, tested |
+ | Groups (create/list/fallback tested); devices, transfer, asset tree, renewals (written, NOT yet tested) | asset/* | 🟡 |
+ | Vendor users | vendoruser/* | 🟡 written, not tested |
+ | Alarms (AI + routine + recent), alarm poller, new-alarm notifications | alarm/*, polling | ✅ done (AI path + poller tested; routine paths share code, not separately tested) |
+ | Alerts: search, ranking, workflow, 5-step flow, event markers | alert/* | ✅ done, tested |
+ | Reference data + static status catalog | reference/* | ✅ done, tested |
+ | Users / roles / permissions / menus admin, tenants (platform) | user/*, role/*, menu/*, platform/* | ⏳ |
+-| Trips + trip builder | trip/* | ⏳ |
++| Trips CRUD/summary/route + trip builder + trip poller | trip/* | ✅ done, tested |
+ | Dispatch, driver app, workforce | dispatch/*, driverapp/*, workforce/* | ⏳ |
+ | Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
+-| Geofences + events, alarm rules | geofence/*, alarmrule/* | ⏳ |
++| Geofences (vendor /path/*) + events + summary | geofence/* | ✅ done, tested (voice broadcasts: VOICE mode needs custom_voices rows; voice module not ported yet) |
++| Alarm rules | alarmrule/* | ✅ done, tested |
+ | Reports (+ Excel/PDF export), dashboard, safety, mobile | report/* (3887 lines), dashboard/*, safety/*, mobile/* | ⏳ |
+ | Notifications + push tokens | notification/* | ✅ done, tested |
+ | Commands, video, voice, audit log API, assistant, search | command/*, video/*, voice/*, … | ⏳ |
+diff --git a/app/main.py b/app/main.py
+index 3e18831..c0fdde6 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,10 +14,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
+ from .common import audit, envelope
+ from .common.errors import ApiException, ErrorCode
+ from .config import get_settings
+-from .modules import alarms, alerts, assets, auth, me, monitor, notifications, reference, vendor_users
++from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, auth, me, monitor, notifications, reference, vendor_users
+ 
+ log = logging.getLogger("safefare")
+-ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router]
++ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router]
+ 
+ 
+ def _details(code: ErrorCode, field_errors=None) -> dict:
+diff --git a/app/modules/alarm_rules.py b/app/modules/alarm_rules.py
+new file mode 100644
+index 0000000..19b3acf
+--- /dev/null
++++ b/app/modules/alarm_rules.py
+@@ -0,0 +1,197 @@
++"""Alarm rules: how alarms of chosen types are handled (stored; applying them needs alarm ingestion hooks, as in Java)."""
++from __future__ import annotations
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field, field_validator, model_validator
++
++from .. import db
++from ..common import audit, envelope, paging, times
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import in_clause
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++
++router = APIRouter(prefix="/api/v1/alarm-rules", tags=["alarm-rules"])
++MODES = ("HIDE", "DISPLAY_ONLY", "PROCESS", "HIGH_PRIORITY")
++OUTCOMES = ("CONFIRMED_ALARM", "FALSE_POSITIVE", "TEST", "DISPATCH_EMERGENCY", "DISPATCH_TERMINAL", "VOICE_COMMAND")
++
++SELECT = ("SELECT r.id, r.tenant_id, r.name, r.handling_mode, r.process_mode, r.auto_outcome, r.popup_enabled, "
++          "r.notify_enabled, r.sound_enabled, r.group_id, g.name AS group_name, r.priority, r.enabled, r.created_at, "
++          "r.updated_at FROM dbo.alarm_rules r LEFT JOIN dbo.device_groups g ON g.id = r.group_id")
++
++
++class RuleRequest(BaseModel):
++    name: str = Field(min_length=1, max_length=120)
++    handlingMode: str
++    processMode: str | None = None
++    autoOutcome: str | None = None
++    popupEnabled: bool | None = None
++    notifyEnabled: bool | None = None
++    soundEnabled: bool | None = None
++    enabled: bool | None = None
++    groupId: int | None = None
++    priority: int | None = Field(None, ge=1, le=1000)
++    alarmTypeIds: list[int] = Field(min_length=1, max_length=500)
++
++    @field_validator("handlingMode")
++    @classmethod
++    def _m(cls, v):
++        if v not in MODES:
++            raise ValueError("invalid handlingMode")
++        return v
++
++    @field_validator("processMode")
++    @classmethod
++    def _p(cls, v):
++        if v is not None and v not in ("AUTO", "MANUAL"):
++            raise ValueError("processMode must be AUTO or MANUAL")
++        return v
++
++    @field_validator("autoOutcome")
++    @classmethod
++    def _o(cls, v):
++        if v is not None and v not in OUTCOMES:
++            raise ValueError("invalid autoOutcome")
++        return v
++
++    @model_validator(mode="after")
++    def _blank(self):
++        if not self.name.strip():
++            raise ValueError("name must not be blank")
++        return self
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _types(conn, tenant_id: int, rule_ids: list[int]) -> dict:
++    out: dict = {}
++    if not rule_ids:
++        return out
++    m, p = in_clause("i", rule_ids)
++    for r in db.rows(conn, "SELECT rt.rule_id, t.id, t.label, t.category FROM dbo.alarm_rule_types rt "
++                           "JOIN dbo.alarm_rules r ON r.id = rt.rule_id AND (:t = 0 OR r.tenant_id = :t) "
++                           f"JOIN dbo.alarm_types t ON t.id = rt.alarm_type_id WHERE rt.rule_id IN ({m}) ORDER BY t.label",
++                     t=tenant_id, **p):
++        out.setdefault(r["rule_id"], []).append({"id": r["id"], "label": r["label"], "category": r["category"]})
++    return out
++
++
++def _dto(r: dict, types: list) -> dict:
++    return {"id": r["id"], "name": r["name"], "handlingMode": r["handling_mode"], "processMode": r["process_mode"],
++            "autoOutcome": r["auto_outcome"], "popupEnabled": bool(r["popup_enabled"]),
++            "notifyEnabled": bool(r["notify_enabled"]), "soundEnabled": bool(r["sound_enabled"]),
++            "groupId": r["group_id"], "groupName": r["group_name"], "priority": r["priority"],
++            "enabled": bool(r["enabled"]), "alarmTypes": types, "createdAt": _f(r["created_at"]),
++            "updatedAt": _f(r["updated_at"])}
++
++
++def _get(conn, tenant_id: int, rid: int) -> dict:
++    r = db.one(conn, SELECT + " WHERE (:t = 0 OR r.tenant_id = :t) AND r.id = :id", t=tenant_id, id=rid)
++    if not r:
++        raise ApiException.not_found("Alarm rule")
++    return r
++
++
++@router.get("")
++def list_rules(enabled: bool | None = None, handlingMode: str | None = None, pageNumber: int = Query(1, ge=1),
++               pageSize: int = Query(20, ge=1, le=100), me: AuthPrincipal = Depends(require("alarm.rule.read"))):
++    if handlingMode is not None and handlingMode not in MODES:
++        raise ApiException(ErrorCode.INVALID_VALUE, "handlingMode must be one of " + ", ".join(MODES))
++    where = (" WHERE (:t = 0 OR r.tenant_id = :t) AND (:en IS NULL OR r.enabled = :en) "
++             "AND (:mode IS NULL OR r.handling_mode = :mode)")
++    p = {"t": me.tenant_id, "en": None if enabled is None else int(enabled), "mode": handlingMode}
++    with db.read_only() as c:
++        total = int(db.scalar(c, "SELECT COUNT(*) FROM dbo.alarm_rules r" + where, **p) or 0)
++        rows = db.rows(c, SELECT + where + " " + db.page_clause(c.dialect.name, "r.priority, r.name",
++                                                                paging.offset(pageNumber, pageSize), pageSize), **p)
++        types = _types(c, me.tenant_id, [r["id"] for r in rows])
++    return envelope.page([_dto(r, types.get(r["id"], [])) for r in rows], total)
++
++
++@router.get("/{rid}")
++def get_rule(rid: int, me: AuthPrincipal = Depends(require("alarm.rule.read"))):
++    with db.read_only() as c:
++        r = _get(c, me.tenant_id, rid)
++        return envelope.ok(_dto(r, _types(c, me.tenant_id, [rid]).get(rid, [])))
++
++
++def _validate(conn, tenant_id: int, req: RuleRequest) -> list[int]:
++    process = req.handlingMode == "PROCESS"
++    if process and req.processMode is None:
++        raise ApiException(ErrorCode.INVALID_VALUE, "processMode is required when handlingMode is PROCESS")
++    if not process and req.processMode is not None:
++        raise ApiException(ErrorCode.INVALID_VALUE, "processMode is allowed only when handlingMode is PROCESS")
++    if req.autoOutcome is not None and req.processMode != "AUTO":
++        raise ApiException(ErrorCode.INVALID_VALUE, "autoOutcome is allowed only when processMode is AUTO")
++    if req.groupId is not None and not db.scalar(
++            conn, "SELECT COUNT(*) FROM dbo.device_groups WHERE (:t = 0 OR tenant_id = :t) AND id = :id AND deleted_at IS NULL",
++            t=tenant_id, id=req.groupId):
++        raise ApiException(ErrorCode.INVALID_REFERENCE, "groupId does not exist")
++    ids = list(dict.fromkeys(req.alarmTypeIds))
++    m, p = in_clause("a", ids)
++    if int(db.scalar(conn, f"SELECT COUNT(*) FROM dbo.alarm_types WHERE id IN ({m})", **p) or 0) != len(ids):
++        raise ApiException(ErrorCode.INVALID_REFERENCE, "Some alarmTypeIds do not exist")
++    return ids
++
++
++def _values(req: RuleRequest) -> dict:
++    return {"name": req.name.strip(), "mode": req.handlingMode, "pm": req.processMode, "ao": req.autoOutcome,
++            "popup": int(req.popupEnabled is None or req.popupEnabled), "notify": int(req.notifyEnabled is None or req.notifyEnabled),
++            "sound": int(req.soundEnabled is None or req.soundEnabled), "gid": req.groupId,
++            "prio": 100 if req.priority is None else req.priority, "en": int(req.enabled is None or req.enabled)}
++
++
++def _replace_types(conn, rid: int, ids: list[int]) -> None:
++    db.execute(conn, "DELETE FROM dbo.alarm_rule_types WHERE rule_id = :i", i=rid)
++    for t in ids:
++        db.execute(conn, "INSERT INTO dbo.alarm_rule_types (rule_id, alarm_type_id) VALUES (:i, :t)", i=rid, t=t)
++
++
++def _summary(req: RuleRequest) -> dict:
++    return {"name": req.name, "handlingMode": req.handlingMode, "alarmTypeIds": req.alarmTypeIds}
++
++
++@router.post("")
++def create_rule(req: RuleRequest, me: AuthPrincipal = Depends(require("alarm.rule.create"))):
++    t = me.require_tenant()
++    with db.transaction() as c:
++        ids = _validate(c, t, req)
++        now = times.to_db(times.now())
++        v = _values(req)
++        rid = db.insert_returning_id(c, "alarm_rules", {
++            "tenant_id": t, "name": v["name"], "handling_mode": v["mode"], "process_mode": v["pm"],
++            "auto_outcome": v["ao"], "popup_enabled": v["popup"], "notify_enabled": v["notify"],
++            "sound_enabled": v["sound"], "group_id": v["gid"], "priority": v["prio"], "enabled": v["en"],
++            "created_at": now, "updated_at": now})
++        _replace_types(c, rid, ids)
++        audit.record(c, t, me.user_id, "ALARM_RULE_CREATE", "ALARM_RULE", rid, None, _summary(req))
++        return envelope.created(_dto(_get(c, t, rid), _types(c, t, [rid]).get(rid, [])))
++
++
++@router.put("/{rid}")
++def update_rule(rid: int, req: RuleRequest, me: AuthPrincipal = Depends(require("alarm.rule.update"))):
++    with db.transaction() as c:
++        before = _get(c, me.tenant_id, rid)
++        t = before["tenant_id"]
++        ids = _validate(c, t, req)
++        db.execute(c, "UPDATE dbo.alarm_rules SET name = :name, handling_mode = :mode, process_mode = :pm, "
++                      "auto_outcome = :ao, popup_enabled = :popup, notify_enabled = :notify, sound_enabled = :sound, "
++                      "group_id = :gid, priority = :prio, enabled = :en, updated_at = :now WHERE id = :id",
++                   id=rid, now=times.to_db(times.now()), **_values(req))
++        _replace_types(c, rid, ids)
++        audit.record(c, t, me.user_id, "ALARM_RULE_UPDATE", "ALARM_RULE", rid,
++                     {"name": before["name"], "handlingMode": before["handling_mode"]}, _summary(req))
++        return envelope.ok(_dto(_get(c, t, rid), _types(c, t, [rid]).get(rid, [])))
++
++
++@router.delete("/{rid}")
++def delete_rule(rid: int, me: AuthPrincipal = Depends(require("alarm.rule.delete"))):
++    with db.transaction() as c:
++        before = _get(c, me.tenant_id, rid)
++        db.execute(c, "DELETE FROM dbo.alarm_rule_types WHERE rule_id = :i", i=rid)   # explicit: SQLite test DB has no FK cascade
++        db.execute(c, "DELETE FROM dbo.alarm_rules WHERE id = :id", id=rid)
++        audit.record(c, before["tenant_id"], me.user_id, "ALARM_RULE_DELETE", "ALARM_RULE", rid,
++                     {"name": before["name"], "handlingMode": before["handling_mode"]}, None)
++    return envelope.ok(None)
+diff --git a/app/modules/geofences.py b/app/modules/geofences.py
+new file mode 100644
+index 0000000..66d6638
+--- /dev/null
++++ b/app/modules/geofences.py
+@@ -0,0 +1,519 @@
++"""Geofences (vendor /path/*) and their events. Vendor-first; every write succeeds at the vendor before local changes."""
++from __future__ import annotations
++
++import datetime as dt
++import json
++import re
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field, field_validator, model_validator
++
++from .. import db
++from ..common import audit, envelope, paging, ranges, times
++from ..common.errors import ApiException, ErrorCode
++from ..common.util import blank_to_none, truncate
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from ..vendor import first
++from ..vendor.api import bsj
++from ..vendor.errors import require_write_success
++from ..vendor.first import Local
++from ..vendor.status import VendorResult
++
++router = APIRouter(prefix="/api/v1/geofences", tags=["geofences"])
++
++SHAPES = {"AREA": {"path_type": 0, "rules": {3, 14}, "min_points": 3},
++          "LINE": {"path_type": 1, "rules": {1, 2, 5}, "min_points": 2}}
++PALETTE = ["#1e90ff", "#00BCD4", "#43CF7C", "#F44336", "#FF9800", "#FFEB3B"]
++DISPLAY_USAGE = {"TTS": 8, "VOICE": 32}
++EVENT_TYPES = ("ENTER", "EXIT", "OVERSPEED", "OFFSET", "INCOMPLETE")
++
++
++# ---- request models ---------------------------------------------------------------------------------------
++class Point(BaseModel):
++    lat: float = Field(ge=-90, le=90)
++    lon: float = Field(ge=-180, le=180)
++
++
++class SpeedLimit(BaseModel):
++    timeRange: str | None = Field(None, pattern=r"^(\d{2}:\d{2}:\d{2}-\d{2}:\d{2}:\d{2})?$")
++    speedLimitKmh: int = Field(ge=1, le=300)
++
++
++class Broadcast(BaseModel):
++    ruleType: int
++    mode: str
++    text: str | None = Field(None, max_length=200)
++    voiceId: int | None = None
++    vendorVoiceId: int | None = None
++    playCount: int = Field(ge=1, le=10)
++
++    @field_validator("mode")
++    @classmethod
++    def _m(cls, v):
++        if v not in DISPLAY_USAGE:
++            raise ValueError("mode must be TTS or VOICE")
++        return v
++
++
++class GeofenceRequest(BaseModel):
++    name: str = Field(min_length=1, max_length=150)
++    shape: str
++    ruleTypes: list[int] = Field(min_length=1)
++    ruleParam: int | None = Field(None, ge=0, le=1)
++    maxSpeed: int | None = Field(None, ge=1, le=300)
++    speedLimit: SpeedLimit | None = None
++    colorIndex: int | None = Field(None, ge=0, le=5)
++    areaType: int | None = Field(None, ge=0, le=9)
++    points: list[Point] = Field(min_length=1, max_length=500)
++    bindType: str | None = None
++    bindIds: list[int] | None = None
++    threshold: int | None = Field(None, ge=0, le=100)
++    broadcasts: list[Broadcast] | None = None
++
++    @field_validator("shape")
++    @classmethod
++    def _s(cls, v):
++        if v not in SHAPES:
++            raise ValueError("shape must be AREA or LINE")
++        return v
++
++    @field_validator("bindType")
++    @classmethod
++    def _b(cls, v):
++        if v is not None and v not in ("GROUP", "DEVICE"):
++            raise ValueError("bindType must be GROUP or DEVICE")
++        return v
++
++    @model_validator(mode="after")
++    def _blank(self):
++        if not self.name.strip():
++            raise ValueError("name must not be blank")
++        return self
++
++
++# ---- vendor <-> local mapping -----------------------------------------------------------------------------
++def _color(v) -> str | None:
++    if v is None or not str(v).strip():
++        return None
++    v = str(v).strip()
++    if re.fullmatch(r"[0-5]", v):
++        return PALETTE[int(v)]
++    return v.lower() if re.fullmatch(r"#[0-9A-Fa-f]{6}", v) else None
++
++
++def _rules(v) -> list[int]:
++    out: list[int] = []
++    for s in (v or "").split(","):
++        s = s.strip()
++        if re.fullmatch(r"\d{1,3}", s) and int(s) not in out:
++            out.append(int(s))
++    return out
++
++
++def _speed_limit(s) -> dict | None:
++    if not s or s.get("inSpeedLimit") is None or not re.fullmatch(r"\d{1,3}", str(s["inSpeedLimit"]).strip()):
++        return None
++    return {"timeRange": s.get("timeRange"), "speedLimitKmh": int(str(s["inSpeedLimit"]).strip())}
++
++
++def _jload(v):
++    try:
++        return json.loads(v) if v else None
++    except ValueError:
++        return None
++
++
++def _local_voice_id(conn, tenant_id, vendor_voice_id):
++    if vendor_voice_id is None:
++        return None
++    return db.scalar(conn, "SELECT id FROM dbo.custom_voices WHERE tenant_id = :t AND vendor_voice_id = :v",
++                     t=tenant_id, v=vendor_voice_id)
++
++
++def _broadcast_dto(conn, tenant_id, b: dict) -> dict:
++    mode = "VOICE" if b.get("displayUsage") == 32 else "TTS"
++    return {"ruleType": b.get("ruleType"), "mode": mode, "text": b.get("text"),
++            "voiceId": _local_voice_id(conn, tenant_id, b.get("voiceId")), "vendorVoiceId": b.get("voiceId"),
++            "playCount": b.get("playCount")}
++
++
++def _load_row(conn, tenant_id: int, gid: int) -> dict:
++    r = db.one(conn, "SELECT * FROM dbo.geofences WHERE (:t = 0 OR tenant_id = :t) AND id = :id AND deleted_at IS NULL",
++               t=tenant_id, id=gid)
++    if not r:
++        raise ApiException.not_found("Geofence")
++    return r
++
++
++def _dto(conn, tenant_id: int, r: dict) -> dict:
++    pts = db.rows(conn, "SELECT lat, lon FROM dbo.geofence_points WHERE geofence_id = :i ORDER BY seq", i=r["id"])
++    binds = db.rows(conn, "SELECT target_type, target_id FROM dbo.geofence_bindings WHERE geofence_id = :i", i=r["id"])
++    bind_type = (binds[0]["target_type"] if binds else
++                 (None if r["select_type"] is None else "GROUP" if r["select_type"] == 0 else "DEVICE"))
++    issued = _jload(r["issued"]) or []
++    return {"id": r["id"], "vendorPathId": r["vendor_path_id"], "name": r["name"], "shape": r["shape_type"],
++            "ruleTypes": _rules(r["rule_types"]), "ruleParam": r["rule_param"], "maxSpeed": r["max_speed"],
++            "speedLimit": _speed_limit(_jload(r["param_text"])), "color": r["color"], "areaType": r["area_type"],
++            "points": [{"lat": p["lat"], "lon": p["lon"]} for p in pts], "bindType": bind_type,
++            "bindIds": [b["target_id"] for b in binds], "vendorSelectIds": r["select_ids"],
++            "threshold": r["threshold"], "broadcasts": [_broadcast_dto(conn, tenant_id, b) for b in issued],
++            "global": None if r["is_global"] is None else bool(r["is_global"]),
++            "syncedAt": None if r["synced_at"] is None else times.format_api(times.as_utc(r["synced_at"]))}
++
++
++def _unsaved(conn, tenant_id: int, p: dict) -> dict:
++    sel = p.get("selectType")
++    return {"id": None, "vendorPathId": p.get("pathId"), "name": p.get("pathName"),
++            "shape": "LINE" if p.get("pathType") == 1 else "AREA", "ruleTypes": _rules(p.get("ruleType")),
++            "ruleParam": p.get("param"), "maxSpeed": p.get("maxSpeed"), "speedLimit": _speed_limit(p.get("paramText")),
++            "color": _color(p.get("color")), "areaType": p.get("areaType") or 0,
++            "points": [{"lat": x["oriLat"], "lon": x["oriLon"]} for x in p.get("pointList") or []
++                       if x.get("oriLat") is not None and x.get("oriLon") is not None],
++            "bindType": None if sel is None else "GROUP" if sel == 0 else "DEVICE", "bindIds": [],
++            "vendorSelectIds": p.get("selectIds"), "threshold": p.get("threshold"),
++            "broadcasts": [_broadcast_dto(conn, tenant_id, b) for b in p.get("issued") or []],
++            "global": None if p.get("global") is None else p["global"] == 1, "syncedAt": None}
++
++
++def _upsert(conn, tenant_id: int, created_by, v: dict) -> int:
++    """Insert or update by (tenant, vendor_path_id); NULL values keep the stored column (COALESCE), like the MERGE."""
++    now = times.to_db(times.now())
++    cols = {"name": truncate(v.get("name"), 150), "shape_type": v.get("shape"), "color": v.get("color"),
++            "area_type": v.get("area_type"), "rule_types": truncate(v.get("rule_types"), 30),
++            "rule_param": v.get("rule_param"), "max_speed": v.get("max_speed"),
++            "param_text": truncate(v.get("param_text"), 400), "select_type": v.get("select_type"),
++            "select_ids": v.get("select_ids"), "threshold": v.get("threshold"), "issued": v.get("issued"),
++            "is_global": v.get("is_global"), "vendor_user_id": v.get("vendor_user_id")}
++    ex = db.one(conn, "SELECT id FROM dbo.geofences WHERE tenant_id = :t AND vendor_path_id = :p", t=tenant_id,
++                p=v["vendor_path_id"])
++    if ex:
++        sets = ", ".join(f"{k} = COALESCE(:{k}, {k})" for k in cols)
++        db.execute(conn, f"UPDATE dbo.geofences SET {sets}, synced_at = :now, updated_at = :now, deleted_at = NULL "
++                         "WHERE id = :id", id=ex["id"], now=now, **cols)
++        return ex["id"]
++    vals = {**cols, "tenant_id": tenant_id, "vendor_path_id": v["vendor_path_id"], "created_by": created_by,
++            "synced_at": now, "created_at": now, "updated_at": now}
++    vals["name"] = vals["name"] or f"Fence {v['vendor_path_id']}"
++    vals["shape_type"] = vals["shape_type"] or "AREA"
++    vals["color"] = vals["color"] or "#1e90ff"
++    vals["area_type"] = vals["area_type"] if vals["area_type"] is not None else 0
++    return db.insert_returning_id(conn, "geofences", vals)
++
++
++def _replace_points(conn, gid: int, pts: list[tuple[float, float]]) -> None:
++    db.execute(conn, "DELETE FROM dbo.geofence_points WHERE geofence_id = :i", i=gid)
++    for seq, (lat, lon) in enumerate(pts, 1):
++        db.execute(conn, "INSERT INTO dbo.geofence_points (geofence_id, seq, lon, lat) VALUES (:i, :s, :lo, :la)",
++                   i=gid, s=seq, lo=lon, la=lat)
++
++
++def _replace_bindings(conn, gid: int, binds: list[tuple[str, int]]) -> None:
++    db.execute(conn, "DELETE FROM dbo.geofence_bindings WHERE geofence_id = :i", i=gid)
++    for ty, tid in dict.fromkeys(binds):
++        db.execute(conn, "INSERT INTO dbo.geofence_bindings (geofence_id, target_type, target_id) VALUES (:i, :t, :x)",
++                   i=gid, t=ty, x=tid)
++
++
++def _local_bindings(conn, tenant_id: int, select_type: int, select_ids: str) -> list[tuple[str, int]]:
++    out = []
++    for raw in select_ids.split(","):
++        s = raw.strip()
++        if not re.fullmatch(r"\d{1,18}", s):
++            continue
++        if select_type == 0:
++            r = db.one(conn, "SELECT id FROM dbo.device_groups WHERE tenant_id = :t AND vendor_group_id = :v "
++                             "AND deleted_at IS NULL", t=tenant_id, v=int(s))
++            if r:
++                out.append(("GROUP", r["id"]))
++        else:
++            r = db.one(conn, "SELECT id FROM dbo.devices WHERE tenant_id = :t AND vendor_vehicle_id = :v "
++                             "AND deleted_at IS NULL", t=tenant_id, v=int(s))
++            if r:
++                out.append(("DEVICE", r["id"]))
++    return out
++
++
++def _store(conn, tenant_id: int, created_by, p: dict) -> int:
++    area = p.get("areaType")
++    gid = _upsert(conn, tenant_id, created_by, {
++        "vendor_path_id": p["pathId"], "name": p.get("pathName"), "shape": "LINE" if p.get("pathType") == 1 else "AREA",
++        "color": _color(p.get("color")), "area_type": area if area is not None and 0 <= area <= 9 else None,
++        "rule_types": p.get("ruleType"), "rule_param": p.get("param"), "max_speed": p.get("maxSpeed"),
++        "param_text": json.dumps(p["paramText"]) if p.get("paramText") is not None else None,
++        "select_type": p.get("selectType"), "select_ids": p.get("selectIds"), "threshold": p.get("threshold"),
++        "issued": json.dumps(p["issued"]) if p.get("issued") else None,
++        "is_global": None if p.get("global") is None else p["global"] == 1, "vendor_user_id": p.get("userId")})
++    pl = p.get("pointList") or []
++    if pl:
++        pts = [(x["oriLat"], x["oriLon"]) for x in sorted(pl, key=lambda x: x.get("pointId") or 0)
++               if x.get("oriLat") is not None and x.get("oriLon") is not None
++               and abs(x["oriLat"]) <= 90 and abs(x["oriLon"]) <= 180]
++        _replace_points(conn, gid, pts)
++    if p.get("selectType") is not None and p.get("selectIds") is not None:
++        _replace_bindings(conn, gid, _local_bindings(conn, tenant_id, p["selectType"], p["selectIds"]))
++    return gid
++
++
++def _active(conn, tenant_id: int, shape: str | None, like: str | None) -> list[dict]:
++    return db.rows(conn, "SELECT * FROM dbo.geofences WHERE (:t = 0 OR tenant_id = :t) AND deleted_at IS NULL "
++                         "AND (:s IS NULL OR shape_type = :s) AND (:n IS NULL OR name LIKE :n) ORDER BY name, id",
++                   t=tenant_id, s=shape, n=None if like is None else f"%{like}%")
++
++
++# ---- reads ------------------------------------------------------------------------------------------------
++@router.get("")
++def list_geofences(shape: str | None = None, name: str | None = None, me: AuthPrincipal = Depends(require("geofence.read"))):
++    if shape is not None and shape not in SHAPES:
++        raise ApiException(ErrorCode.INVALID_VALUE, "shape must be AREA or LINE")
++    t = me.tenant_id
++    q: dict = {"queryType": 0 if shape is None else 1 if shape == "AREA" else 2}
++    like = blank_to_none(name.strip() if name else None)
++    if like:
++        q["name"] = like
++    complete = shape is None and like is None
++
++    def persist(data):
++        seen = []
++        with db.transaction() as c:
++            for p in data:
++                if p.get("pathId") is None:
++                    continue
++                seen.append(p["pathId"])
++                _store(c, t, None, p)
++            if complete:
++                keep = seen or [-1]
++                marks = ", ".join(f":k{i}" for i in range(len(keep)))
++                db.execute(c, "UPDATE dbo.geofences SET deleted_at = :now WHERE (:t = 0 OR tenant_id = :t) AND "
++                              "deleted_at IS NULL AND vendor_path_id IS NOT NULL AND vendor_path_id NOT IN (" + marks + ")",
++                           now=times.to_db(times.now()), t=t, **{f"k{i}": v for i, v in enumerate(keep)})
++            return [_dto(c, t, r) for r in _active(c, t, shape, like)
++                    if r["vendor_path_id"] is not None and r["vendor_path_id"] in seen]
++
++    def map_only(data):
++        with db.read_only() as c:
++            return [_unsaved(c, t, p) for p in data]
++
++    def local():
++        with db.read_only() as c:
++            items = [_dto(c, t, r) for r in _active(c, t, shape, like)]
++        return Local(items, not items, None)
++    s = first.read(bsj.path_list(t, q), lambda d: len(d) == 0, persist, map_only, local)
++    return envelope.sourced(s.data, len(s.data), s.info)
++
++
++@router.get("/events")
++def events(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++           geofenceId: int | None = None, deviceId: int | None = None, eventType: str | None = None,
++           pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100),
++           me: AuthPrincipal = Depends(require("geofence.read"))):
++    where, p, _ = _event_where(me.tenant_id, frm, to, geofenceId, deviceId, eventType)
++    with db.read_only() as c:
++        total = int(db.scalar(c, "SELECT COUNT(*) " + where, **p) or 0)
++        rows = db.rows(c, "SELECT e.id, e.geofence_id, g.name AS geofence_name, e.device_id, d.name AS device_name, "
++                          "d.terminal_no, e.event_type, e.event_time, e.lat, e.lon, e.speed_kmh, e.duration_sec " + where +
++                       " " + db.page_clause(c.dialect.name, "e.event_time DESC, e.id DESC",
++                                            paging.offset(pageNumber, pageSize), pageSize), **p)
++    items = [{"id": r["id"], "geofenceId": r["geofence_id"], "geofenceName": r["geofence_name"],
++              "deviceId": r["device_id"], "deviceName": r["device_name"], "terminalNo": r["terminal_no"],
++              "eventType": r["event_type"], "eventTime": times.format_api(times.as_utc(r["event_time"])),
++              "lat": r["lat"], "lon": r["lon"], "speedKmh": r["speed_kmh"], "durationSec": r["duration_sec"]} for r in rows]
++    return envelope.page(items, total)
++
++
++def _event_where(tenant_id, frm, to, geofence_id, device_id, event_type):
++    if event_type is not None and event_type not in EVENT_TYPES:
++        raise ApiException(ErrorCode.INVALID_VALUE, "eventType must be one of " + ", ".join(EVENT_TYPES))
++    rng = ranges.of(frm, to, dt.timedelta(days=7), dt.timedelta(days=92))
++    where = ("FROM dbo.geofence_events e JOIN dbo.geofences g ON g.id = e.geofence_id JOIN dbo.devices d ON d.id = e.device_id "
++             "WHERE (:t = 0 OR e.tenant_id = :t) AND e.event_time >= :f AND e.event_time < :to "
++             "AND (:g IS NULL OR e.geofence_id = :g) AND (:d IS NULL OR e.device_id = :d) AND (:ty IS NULL OR e.event_type = :ty)")
++    return where, {"t": tenant_id, "f": times.to_db(rng.start), "to": times.to_db(rng.end), "g": geofence_id,
++                   "d": device_id, "ty": event_type}, rng
++
++
++@router.get("/events/summary")
++def events_summary(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                   geofenceId: int | None = None, deviceId: int | None = None,
++                   me: AuthPrincipal = Depends(require("geofence.read"))):
++    where, p, rng = _event_where(me.tenant_id, frm, to, geofenceId, deviceId, None)
++    by = {t: 0 for t in sorted(EVENT_TYPES)}
++    with db.read_only() as c:
++        for r in db.rows(c, "SELECT e.event_type, COUNT(*) AS n " + where + " GROUP BY e.event_type", **p):
++            by[r["event_type"]] = int(r["n"])
++    return envelope.ok({"from": times.format_api(rng.start), "to": times.format_api(rng.end), "byType": by})
++
++
++@router.get("/{gid}")
++def get_geofence(gid: int, me: AuthPrincipal = Depends(require("geofence.read"))):
++    t = me.tenant_id
++    with db.read_only() as c:
++        local_row = _load_row(c, t, gid)
++    result = (VendorResult.not_linked() if local_row["vendor_path_id"] is None
++              else bsj.path_one(t, local_row["vendor_path_id"]))
++
++    def persist(p):
++        with db.transaction() as c:
++            return _dto(c, t, _load_row(c, t, _store(c, t, None, p)))
++
++    def map_only(p):
++        with db.read_only() as c:
++            return _unsaved(c, t, p)
++
++    def local():
++        with db.read_only() as c:
++            return Local(_dto(c, t, local_row), False, times.as_utc(local_row["synced_at"]))
++    s = first.read(result, lambda p: p.get("pathId") is None, persist, map_only, local)
++    return envelope.sourced(s.data, s.total, s.info)
++
++
++# ---- writes -----------------------------------------------------------------------------------------------
++def _vendor_select_ids(conn, tenant_id: int, bind_type: str, ids: list[int]) -> str:
++    out = []
++    for i in dict.fromkeys(ids):
++        if bind_type == "GROUP":
++            r = db.one(conn, "SELECT vendor_group_id AS v FROM dbo.device_groups WHERE id = :i AND tenant_id = :t "
++                             "AND deleted_at IS NULL", i=i, t=tenant_id)
++            if not r:
++                raise ApiException.not_found("Group")
++        else:
++            r = db.one(conn, "SELECT vendor_vehicle_id AS v FROM dbo.devices WHERE id = :i AND tenant_id = :t "
++                             "AND deleted_at IS NULL", i=i, t=tenant_id)
++            if not r:
++                raise ApiException.not_found("Device")
++        if r["v"] is None:
++            raise ApiException(ErrorCode.INVALID_REFERENCE, f"{bind_type} {i} is not linked to the vendor")
++        out.append(str(r["v"]))
++    return ",".join(out)
++
++
++def _need(cond: bool, value, message: str):
++    if cond and value is None:
++        raise ApiException(ErrorCode.INVALID_VALUE, message)
++
++
++def _write_body(tenant_id: int, path_id: int | None, req: GeofenceRequest) -> dict:
++    shape = SHAPES[req.shape]
++    rules = sorted(set(req.ruleTypes))
++    if not set(rules) <= shape["rules"]:
++        raise ApiException(ErrorCode.INVALID_VALUE, f"{req.shape} fences support ruleTypes {sorted(shape['rules'])}")
++    if len(req.points) < shape["min_points"]:
++        raise ApiException(ErrorCode.INVALID_VALUE, f"{req.shape} fences need at least {shape['min_points']} points")
++    _need(3 in rules, req.ruleParam, "ruleParam (0 no driving out, 1 no driving in) is required for rule 3")
++    _need(1 in rules, req.maxSpeed, "maxSpeed is required for rule 1")
++    _need(14 in rules, req.speedLimit, "speedLimit is required for rule 14")
++    _need(5 in rules, req.threshold, "threshold is required for rule 5")
++    if (req.bindType is None) != (not req.bindIds):
++        raise ApiException(ErrorCode.INVALID_VALUE, "bindType and bindIds must be given together")
++    issued, select_ids = [], None
++    with db.read_only() as c:
++        for b in req.broadcasts or []:
++            if b.ruleType not in rules:
++                raise ApiException(ErrorCode.INVALID_VALUE, "A broadcast ruleType must be one of the fence ruleTypes")
++            vv = None
++            if b.mode == "VOICE":
++                if b.voiceId is None:
++                    raise ApiException(ErrorCode.INVALID_VALUE, "voiceId is required for VOICE broadcasts")
++                row = db.one(c, "SELECT vendor_voice_id FROM dbo.custom_voices WHERE tenant_id = :t AND id = :i",
++                             t=tenant_id, i=b.voiceId)
++                if not row:
++                    raise ApiException.not_found("Voice")
++                if row["vendor_voice_id"] is None:
++                    raise ApiException(ErrorCode.INVALID_REFERENCE, "The voice is not linked to the vendor")
++                vv = row["vendor_voice_id"]
++            elif not (b.text or "").strip():
++                raise ApiException(ErrorCode.INVALID_VALUE, "text is required for TTS broadcasts")
++            issued.append({k: v for k, v in {"ruleType": b.ruleType, "text": b.text.strip() if b.mode == "TTS" else None,
++                                             "displayUsage": DISPLAY_USAGE[b.mode], "playCount": b.playCount,
++                                             "voiceId": vv}.items() if v is not None})
++        if req.bindType:
++            select_ids = _vendor_select_ids(c, tenant_id, req.bindType, req.bindIds)
++    limit = None
++    if req.speedLimit:
++        limit = {"timeRange": req.speedLimit.timeRange or "", "inSpeedLimit": str(req.speedLimit.speedLimitKmh)}
++    body = {"pathId": path_id, "pathName": req.name.strip(), "pathType": shape["path_type"],
++            "ruleType": ",".join(map(str, rules)), "param": req.ruleParam if 3 in rules else None,
++            "maxSpeed": req.maxSpeed if 1 in rules else None, "paramText": limit if 14 in rules else None,
++            "color": str(req.colorIndex or 0), "areaType": req.areaType or 0,
++            "pointList": [{"oriLon": p.lon, "oriLat": p.lat} for p in req.points],
++            "selectType": None if req.bindType is None else 0 if req.bindType == "GROUP" else 1,
++            "selectIds": select_ids, "issued": issued or None, "threshold": req.threshold if 5 in rules else None}
++    return {k: v for k, v in body.items() if v is not None}
++
++
++def _bindings(req: GeofenceRequest) -> list[tuple[str, int]]:
++    return [] if not req.bindType or not req.bindIds else [(req.bindType, i) for i in dict.fromkeys(req.bindIds)]
++
++
++@router.post("")
++def create(req: GeofenceRequest, me: AuthPrincipal = Depends(require("geofence.create"))):
++    t = me.require_tenant()
++    body = _write_body(t, None, req)
++    require_write_success(bsj.path_add(t, body))
++    name = req.name.strip()
++    listed = bsj.path_list(t, {"queryType": 1 if req.shape == "AREA" else 2, "name": name})
++    created = None
++    if listed.is_success and listed.data:
++        with db.read_only() as c:
++            known = {r["vendor_path_id"] for r in db.rows(c, "SELECT vendor_path_id FROM dbo.geofences WHERE tenant_id = :t", t=t)}
++        cands = [p for p in listed.data if p.get("pathId") is not None and p.get("pathName") == name
++                 and p["pathId"] not in known]
++        created = max(cands, key=lambda p: p["pathId"]) if cands else None
++    if created is None:
++        with db.transaction() as c:
++            audit.record(c, t, me.user_id, "GEOFENCE_CREATE", "GEOFENCE", None, None, {"name": req.name})
++        raise ApiException(ErrorCode.VENDOR_OUTCOME_UNKNOWN,
++                           "The vendor accepted the fence but it could not be found yet; list the fences before retrying")
++    full = bsj.path_one(t, created["pathId"])
++    use_full = full.is_success and full.data and full.data.get("pathId") is not None
++    stored = full.data if use_full else created
++    with db.transaction() as c:
++        gid = _store(c, t, me.user_id, stored)
++        if not use_full:
++            _replace_bindings(c, gid, _bindings(req))
++        audit.record(c, t, me.user_id, "GEOFENCE_CREATE", "GEOFENCE", gid, None,
++                     {"name": req.name, "vendorPathId": created["pathId"]})
++        return envelope.created(_dto(c, t, _load_row(c, t, gid)))
++
++
++@router.put("/{gid}")
++def update(gid: int, req: GeofenceRequest, me: AuthPrincipal = Depends(require("geofence.update"))):
++    t = me.tenant_id
++    with db.read_only() as c:
++        local_row = _load_row(c, t, gid)
++    t = local_row["tenant_id"]
++    if local_row["vendor_path_id"] is None:
++        raise ApiException(ErrorCode.OPERATION_NOT_ALLOWED, "This fence is not linked to the vendor; no change was made")
++    body = _write_body(t, local_row["vendor_path_id"], req)
++    require_write_success(bsj.path_modify(t, body))
++    full = bsj.path_one(t, local_row["vendor_path_id"])
++    with db.transaction() as c:
++        if full.is_success and full.data and full.data.get("pathId") is not None:
++            _store(c, t, None, full.data)
++        else:
++            _upsert(c, t, None, {
++                "vendor_path_id": local_row["vendor_path_id"], "name": body["pathName"], "shape": req.shape,
++                "color": PALETTE[req.colorIndex or 0], "area_type": body["areaType"], "rule_types": body["ruleType"],
++                "rule_param": body.get("param"), "max_speed": body.get("maxSpeed"),
++                "param_text": json.dumps(body["paramText"]) if body.get("paramText") else None,
++                "select_type": body.get("selectType"), "select_ids": body.get("selectIds"),
++                "threshold": body.get("threshold"), "issued": json.dumps(body["issued"]) if body.get("issued") else None})
++            _replace_points(c, gid, [(p.lat, p.lon) for p in req.points])
++            _replace_bindings(c, gid, _bindings(req))
++        audit.record(c, t, me.user_id, "GEOFENCE_UPDATE", "GEOFENCE", gid, {"name": local_row["name"]}, {"name": req.name})
++        return envelope.ok(_dto(c, t, _load_row(c, t, gid)))
++
++
++@router.delete("/{gid}")
++def delete(gid: int, me: AuthPrincipal = Depends(require("geofence.delete"))):
++    t = me.tenant_id
++    with db.read_only() as c:
++        local_row = _load_row(c, t, gid)
++    t = local_row["tenant_id"]
++    if local_row["vendor_path_id"] is not None:
++        require_write_success(bsj.path_remove(t, local_row["vendor_path_id"]))
++    with db.transaction() as c:
++        db.execute(c, "UPDATE dbo.geofences SET deleted_at = :now WHERE id = :id", now=times.to_db(times.now()), id=gid)
++        audit.record(c, t, me.user_id, "GEOFENCE_DELETE", "GEOFENCE", gid,
++                     {"name": local_row["name"], "vendorPathId": str(local_row["vendor_path_id"])}, None)
++    return envelope.ok(None)
+diff --git a/app/modules/track.py b/app/modules/track.py
+new file mode 100644
+index 0000000..6af348d
+--- /dev/null
++++ b/app/modules/track.py
+@@ -0,0 +1,121 @@
++"""Track playback (BSJ 3.2): GET /api/v1/devices/{id}/track, vendor-first, points stored for local fallback."""
++from __future__ import annotations
++
++import datetime as dt
++import json
++from decimal import ROUND_HALF_UP, Decimal
++
++from fastapi import APIRouter, Depends, Query
++
++from .. import db
++from ..common import envelope, times
++from ..common.errors import ApiException, ErrorCode
++from ..config import get_settings
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from ..vendor import first
++from ..vendor.api import bsj
++from ..vendor.first import Local
++from ..vendor.status import VendorResult
++from ..vendor.times import VendorTimes
++from . import devices_repo, telemetry
++from .monitor import battery, valid_coordinates
++
++router = APIRouter(prefix="/api/v1", tags=["track"])
++MAX_LOCAL_POINTS = 50_000
++FILTERS = {"LOCATED": 0, "ALL": 1, "UNLOCATED": 2}
++
++
++def _mileage(km):
++    return None if km is None else float(Decimal(str(km)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _int(v):
++    return None if v is None else int(v)
++
++
++def _vendor_points(vt: VendorTimes, t: dict) -> list[dict]:
++    out = []
++    for p in t.get("trackList") or []:
++        out.append({"deviceTime": _f(times.millis(vt.parse(p.get("devTime")))), "lat": p.get("lat"), "lon": p.get("lon"),
++                    "speedKmh": p.get("speed"), "directionDeg": _int(p.get("direct")), "mileageKm": _mileage(p.get("mileage")),
++                    "runState": _int(p.get("runState")), "positionState": _int(p.get("positionState")),
++                    "batteryPct": battery(p.get("power")), "stopSeconds": _int(p.get("stopTime")),
++                    "pointType": _int(p.get("pointType")),
++                    "alarm": p.get("typeAlarm") if (p.get("typeAlarm") or "").strip() else None})
++    return out
++
++
++def _vendor_track(vt, device, frm, to, t) -> dict:
++    pts = _vendor_points(vt, t)
++    return {"deviceId": device["id"], "name": device["name"], "terminalNo": device["terminal_no"], "from": _f(frm),
++            "to": _f(to), "pointCount": len(pts), "firstTime": _f(vt.parse(t.get("firstTime"))),
++            "lastTime": _f(vt.parse(t.get("lastTime"))), "relativeMileageKm": t.get("relativeMileage"), "points": pts}
++
++
++def _row(tenant_id: int, device_id: int, vt: VendorTimes, p: dict):
++    time_ = times.millis(vt.parse(p.get("devTime")))
++    if time_ is None or not valid_coordinates(p.get("lat"), p.get("lon")) or p.get("positionState") == 0:
++        return None
++    extra = {k: p.get(k) for k in ("pointType", "stopTime", "timeSecond", "typeAlarm", "alarmLevelInt", "accState")}
++    return {"tenant_id": tenant_id, "device_id": device_id, "device_time": time_, "lat": p["lat"], "lon": p["lon"],
++            "speed_kmh": p.get("speed"), "direction_deg": _int(p.get("direct")), "altitude_m": None,
++            "mileage_km": _mileage(p.get("mileage")), "run_state": _int(p.get("runState")),
++            "position_state": _int(p.get("positionState")), "battery_pct": battery(p.get("power")),
++            "is_backfill": p.get("returnPass") == 1, "extra": json.dumps(extra)}
++
++
++@router.get("/devices/{did}/track")
++def track(did: int, frm: dt.datetime = Query(..., alias="from"), to: dt.datetime = Query(...),
++          includeStops: bool = True, minStopMinutes: int = Query(0, ge=0, le=1440),
++          positionFilter: str = "LOCATED", me: AuthPrincipal = Depends(require("track.read"))):
++    t = me.tenant_id
++    with db.read_only() as c:
++        device = devices_repo.require(c, t, did)
++    res = fetch_track(t, device, frm, to, includeStops, minStopMinutes, positionFilter)
++    return envelope.sourced(res.data, res.total, res.info)
++
++
++def fetch_track(t: int, device: dict, frm, to, include_stops: bool, min_stop_minutes: int, position_filter: str):
++    """Vendor-first track for one device (shared with the trip builder). Returns first.Sourced."""
++    includeStops, minStopMinutes, positionFilter = include_stops, min_stop_minutes, position_filter
++    if positionFilter not in FILTERS:
++        raise ApiException(ErrorCode.INVALID_VALUE, "positionFilter must be LOCATED, ALL or UNLOCATED")
++    frm, to = times.as_utc(frm), times.as_utc(to)
++    s = get_settings()
++    if not frm < to:
++        raise ApiException(ErrorCode.INVALID_VALUE, "from must be before to")
++    if frm + dt.timedelta(days=s.vendor_max_track_range_days) < to:
++        raise ApiException(ErrorCode.INVALID_VALUE,
++                           f"The time range may not exceed {s.vendor_max_track_range_days} days")
++    vt = VendorTimes(s.vendor_time_zone)
++    result = (VendorResult.not_linked() if device.get("vendor_vehicle_id") is None else
++              bsj.track(t, vt.format(frm), vt.format(to), 1, device["terminal_no"], minStopMinutes,
++                        1 if includeStops else 0, FILTERS[positionFilter]))
++
++    def persist(data):
++        rows = [r for r in (_row(device["tenant_id"], device["id"], vt, p) for p in data.get("trackList") or []) if r]
++        with db.transaction() as c:
++            for r in rows:
++                telemetry.insert_position(c, r)
++        return _vendor_track(vt, device, frm, to, data)
++
++    def local():
++        pts: list[dict] = []
++        if positionFilter != "UNLOCATED":
++            with db.read_only() as c:
++                rows = telemetry.positions(c, t, device["id"], frm, to, MAX_LOCAL_POINTS)
++            pts = [{"deviceTime": _f(r["device_time"]), "lat": r["lat"], "lon": r["lon"], "speedKmh": r["speed_kmh"],
++                    "directionDeg": r["direction_deg"], "mileageKm": None if r["mileage_km"] is None else float(r["mileage_km"]),
++                    "runState": r["run_state"], "positionState": r["position_state"], "batteryPct": r["battery_pct"],
++                    "stopSeconds": None, "pointType": None, "alarm": None} for r in rows]
++        dto = {"deviceId": device["id"], "name": device["name"], "terminalNo": device["terminal_no"], "from": _f(frm),
++               "to": _f(to), "pointCount": len(pts), "firstTime": pts[0]["deviceTime"] if pts else None,
++               "lastTime": pts[-1]["deviceTime"] if pts else None, "relativeMileageKm": None, "points": pts}
++        return Local(dto, not pts, None)
++    res = first.read(result, lambda d: not d.get("trackList"), persist, lambda d: _vendor_track(vt, device, frm, to, d), local)
++    return res
+diff --git a/app/modules/trip_builder.py b/app/modules/trip_builder.py
+new file mode 100644
+index 0000000..60e9a7c
+--- /dev/null
++++ b/app/modules/trip_builder.py
+@@ -0,0 +1,170 @@
++"""Builds trips from the vendor track (port of TripBuilder): motion segments with a 5-min stop gap, >= 0.2 km."""
++from __future__ import annotations
++
++import datetime as dt
++import math
++from dataclasses import dataclass
++from decimal import ROUND_HALF_UP, Decimal
++
++from .. import db
++from ..common import times
++from ..config import get_settings
++from ..vendor.first import DataSourceInfo  # noqa: F401
++from ..vendor.times import VendorTimes
++from . import alerts as _alerts  # noqa: F401  (PASSENGER_COUNT_MISMATCH constant below mirrors AlertSql)
++from . import track as track_mod
++
++MOVING_KMH = 5.0
++STOP_GAP = dt.timedelta(minutes=5)
++MIN_STOP = dt.timedelta(minutes=1)
++MIN_TRIP_KM = 0.2
++MAX_STEP_KMH = 250.0
++PASSENGER_COUNT_MISMATCH = 100001
++
++
++@dataclass
++class Point:
++    time: dt.datetime
++    lat: float
++    lon: float
++    speed: float
++
++    @property
++    def moving(self) -> bool:
++        return self.speed >= MOVING_KMH
++
++
++@dataclass
++class Segment:
++    start: dt.datetime
++    end: dt.datetime | None
++    first: Point
++    last: Point
++    distance_km: Decimal
++    driving_seconds: int
++    idle_seconds: int
++    max_speed: float
++    avg_speed: float | None
++    stop_count: int
++
++
++def haversine_km(a: Point, b: Point) -> float:
++    d_lat, d_lon = math.radians(b.lat - a.lat), math.radians(b.lon - a.lon)
++    h = math.sin(d_lat / 2) ** 2 + math.cos(math.radians(a.lat)) * math.cos(math.radians(b.lat)) * math.sin(d_lon / 2) ** 2
++    return 2 * 6371.0088 * math.asin(min(1.0, math.sqrt(h)))
++
++
++def points_from_track(track_points: list[dict]) -> list[Point]:
++    out = [Point(times.parse_instant(p["deviceTime"]), p["lat"], p["lon"], float(p["speedKmh"] or 0))
++           for p in track_points if p.get("deviceTime") and p.get("lat") is not None and p.get("lon") is not None]
++    return sorted(out, key=lambda p: p.time)
++
++
++def segments(points: list[Point], until: dt.datetime) -> list[Segment]:
++    out: list[Segment] = []
++    current: list[Point] = []
++    last_moving = -1
++    for p in points:
++        if current:
++            prev = current[-1]
++            ended = (p.time - prev.time >= STOP_GAP) or (p.time - current[last_moving].time >= STOP_GAP)
++            if ended:
++                _add(out, current[:last_moving + 1], True)
++                current, last_moving = [], -1
++        if not current and not p.moving:
++            continue
++        current.append(p)
++        if p.moving:
++            last_moving = len(current) - 1
++    if current:
++        closed = until - current[last_moving].time >= STOP_GAP
++        _add(out, current[:last_moving + 1], closed)
++    return out
++
++
++def _add(out: list[Segment], trip: list[Point], closed: bool) -> None:
++    km, driving, idle, stops, max_speed = 0.0, 0, 0, 0, 0.0
++    still_since: dt.datetime | None = None
++    for i, p in enumerate(trip):
++        max_speed = max(max_speed, p.speed)
++        if i > 0:
++            a = trip[i - 1]
++            seconds = int((p.time - a.time).total_seconds())
++            step = haversine_km(a, p)
++            if seconds > 0 and step / seconds * 3600 <= MAX_STEP_KMH:
++                km += step
++            if a.moving or p.moving:
++                driving += seconds
++            else:
++                idle += seconds
++        if not p.moving and still_since is None:
++            still_since = trip[i - 1].time if i > 0 else p.time
++        elif p.moving and still_since is not None:
++            if p.time - still_since >= MIN_STOP:
++                stops += 1
++            still_since = None
++    if km < MIN_TRIP_KM:
++        return
++    first, last = trip[0], trip[-1]
++    out.append(Segment(first.time, last.time if closed else None, first, last,
++                       Decimal(str(km)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP), driving, idle, max_speed,
++                       None if driving == 0 else km / driving * 3600, stops))
++
++
++_ALARM_COUNT = ("(SELECT CASE WHEN COUNT(*) > 32767 THEN 32767 ELSE COUNT(*) END FROM dbo.alarms "
++                "WHERE (:t = 0 OR tenant_id = :t) AND device_id = :dev AND alarm_time >= :start "
++                f"AND alarm_time <= COALESCE(:end, :now) AND alarm_type_id NOT IN ({PASSENGER_COUNT_MISMATCH}))")
++
++
++def _save(conn, tenant_id: int, device_id: int, s: Segment, now: dt.datetime) -> int:
++    p = {"t": tenant_id, "dev": device_id, "start": times.to_db(s.start), "end": None if s.end is None else times.to_db(s.end),
++         "now": times.to_db(now), "slat": s.first.lat, "slon": s.first.lon, "elat": s.last.lat, "elon": s.last.lon,
++         "dist": s.distance_km, "drv": s.driving_seconds, "idle": s.idle_seconds, "mx": s.max_speed, "av": s.avg_speed,
++         "stops": s.stop_count}
++    n = db.execute(conn, "UPDATE dbo.trips SET end_time = :end, end_lat = :elat, end_lon = :elon, distance_km = :dist, "
++                         "driving_seconds = :drv, idle_seconds = :idle, max_speed_kmh = :mx, avg_speed_kmh = :av, "
++                         f"stop_count = :stops, alarm_count = {_ALARM_COUNT} "
++                         "WHERE (:t = 0 OR tenant_id = :t) AND device_id = :dev AND start_time = :start AND end_time IS NULL", **p)
++    if n > 0:
++        return n
++    hint = " WITH (UPDLOCK, HOLDLOCK)" if conn.dialect.name == "mssql" else ""
++    top = "SELECT TOP (1) driver_id" if conn.dialect.name == "mssql" else "SELECT driver_id"
++    lim = "" if conn.dialect.name == "mssql" else " LIMIT 1"
++    return db.execute(
++        conn, "INSERT INTO dbo.trips (tenant_id, device_id, driver_id, start_time, end_time, start_lat, start_lon, end_lat, "
++              "end_lon, distance_km, driving_seconds, idle_seconds, max_speed_kmh, avg_speed_kmh, stop_count, alarm_count, "
++              f"created_at) SELECT :t, :dev, ({top} FROM dbo.device_driver_assignments WHERE (:t = 0 OR tenant_id = :t) "
++              "AND device_id = :dev AND assigned_from <= :start AND (assigned_to IS NULL OR assigned_to > :start) "
++              f"ORDER BY assigned_from DESC{lim}), :start, :end, :slat, :slon, :elat, :elon, :dist, :drv, :idle, :mx, :av, "
++              f":stops, {_ALARM_COUNT}, :now WHERE NOT EXISTS (SELECT 1 FROM dbo.trips{hint} WHERE (:t = 0 OR tenant_id = :t) "
++              "AND device_id = :dev AND start_time < COALESCE(:end, :now) AND COALESCE(end_time, :now) > :start)", **p)
++
++
++def _from(conn, tenant_id: int, device_id: int, floor: dt.datetime, now: dt.datetime) -> dt.datetime:
++    top = "TOP (1) " if conn.dialect.name == "mssql" else ""
++    lim = "" if top else " LIMIT 1"
++    latest = db.one(conn, f"SELECT {top}start_time, end_time FROM dbo.trips WHERE (:t = 0 OR tenant_id = :t) "
++                          f"AND device_id = :d ORDER BY start_time DESC{lim}", t=tenant_id, d=device_id)
++    frm = floor
++    if latest:
++        start, end = times.as_utc(latest["start_time"]), times.as_utc(latest["end_time"])
++        frm = start if end is None else max(end + dt.timedelta(seconds=1), floor)
++    return max(frm, now - dt.timedelta(days=get_settings().vendor_max_track_range_days))
++
++
++def build(tenant_id: int, device: dict, floor: dt.datetime) -> int:
++    """Continue one device's trips from its latest trip; returns rows written (0 unless the vendor answered)."""
++    now = times.now()
++    with db.read_only() as c:
++        frm = _from(c, tenant_id, device["id"], floor, now)
++    if not frm + MIN_STOP < now:
++        return 0
++    res = track_mod.fetch_track(tenant_id, device, frm, now, False, 0, "LOCATED")
++    if res.info.source != "VENDOR" or not res.data["points"]:
++        return 0
++    segs = segments(points_from_track(res.data["points"]), now)
++    n = 0
++    with db.transaction() as c:
++        for s in segs:
++            n += _save(c, tenant_id, device["id"], s, now)
++    return n
+diff --git a/app/modules/trips.py b/app/modules/trips.py
+new file mode 100644
+index 0000000..819bc37
+--- /dev/null
++++ b/app/modules/trips.py
+@@ -0,0 +1,215 @@
++"""Trips: list/summary/detail/route + manual create/update/delete (trips built from positions come from the builder)."""
++from __future__ import annotations
++
++import datetime as dt
++from decimal import ROUND_HALF_UP, Decimal
++
++from fastapi import APIRouter, Depends, Query
++from pydantic import BaseModel, Field
++
++from .. import db
++from ..common import audit, envelope, paging, ranges, times
++from ..common.errors import ApiException, ErrorCode
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from . import alerts, telemetry
++
++router = APIRouter(prefix="/api/v1/trips", tags=["trips"])
++DEFAULT_RANGE, MAX_RANGE = dt.timedelta(days=7), dt.timedelta(days=92)
++MAX_ROUTE_POINTS = 5000
++
++SELECT = ("SELECT tr.id, tr.tenant_id, tr.device_id, d.name AS device_name, d.terminal_no, tr.driver_id, r.name AS driver_name, "
++          "tr.start_time, tr.end_time, tr.start_lat, tr.start_lon, tr.end_lat, tr.end_lon, tr.distance_km, "
++          "tr.driving_seconds, tr.idle_seconds, tr.max_speed_kmh, tr.avg_speed_kmh, tr.stop_count, tr.alarm_count "
++          "FROM dbo.trips tr JOIN dbo.devices d ON d.id = tr.device_id LEFT JOIN dbo.drivers r ON r.id = tr.driver_id")
++FILTER = (" WHERE (:t = 0 OR tr.tenant_id = :t) AND tr.start_time >= :f AND tr.start_time < :to "
++          "AND (:dev IS NULL OR tr.device_id = :dev) AND (:drv IS NULL OR tr.driver_id = :drv)")
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _dec(v) -> float:
++    return float(Decimal(str(v or 0)).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP))
++
++
++def trip_dto(r: dict) -> dict:
++    start, end = times.as_utc(r["start_time"]), times.as_utc(r["end_time"])
++    duration = int(((end or times.now()) - start).total_seconds())
++    return {"id": r["id"], "deviceId": r["device_id"], "deviceName": r["device_name"], "terminalNo": r["terminal_no"],
++            "driverId": r["driver_id"], "driverName": r["driver_name"], "startTime": _f(start), "endTime": _f(end),
++            "inProgress": end is None, "startLat": r["start_lat"], "startLon": r["start_lon"], "endLat": r["end_lat"],
++            "endLon": r["end_lon"], "distanceKm": _dec(r["distance_km"]), "durationSeconds": duration,
++            "drivingSeconds": r["driving_seconds"] or 0, "idleSeconds": r["idle_seconds"] or 0,
++            "maxSpeedKmh": r["max_speed_kmh"], "avgSpeedKmh": r["avg_speed_kmh"], "stopCount": r["stop_count"] or 0,
++            "alarmCount": r["alarm_count"] or 0}
++
++
++def _filter(tenant_id, frm, to, device_id, driver_id):
++    rng = ranges.of(frm, to, DEFAULT_RANGE, MAX_RANGE)
++    return rng, {"t": tenant_id, "f": times.to_db(rng.start), "to": times.to_db(rng.end), "dev": device_id, "drv": driver_id}
++
++
++def _load(conn, tenant_id: int, tid: int) -> dict:
++    r = db.one(conn, SELECT + " WHERE (:t = 0 OR tr.tenant_id = :t) AND tr.id = :id", t=tenant_id, id=tid)
++    if not r:
++        raise ApiException.not_found("Trip")
++    return r
++
++
++def _stops(conn, tenant_id: int, tid: int) -> list[dict]:
++    return [{"id": s["id"], "stopType": s["stop_type"], "startTime": _f(s["start_time"]), "endTime": _f(s["end_time"]),
++             "lat": s["lat"], "lon": s["lon"], "address": s["address"]}
++            for s in db.rows(conn, "SELECT id, stop_type, start_time, end_time, lat, lon, address FROM dbo.trip_stops "
++                                   "WHERE (:t = 0 OR tenant_id = :t) AND trip_id = :id ORDER BY start_time", t=tenant_id, id=tid)]
++
++
++@router.get("")
++def list_trips(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++               deviceId: int | None = None, driverId: int | None = None, pageNumber: int = Query(1, ge=1),
++               pageSize: int = Query(20, ge=1, le=100), me: AuthPrincipal = Depends(require("track.read"))):
++    _, p = _filter(me.tenant_id, frm, to, deviceId, driverId)
++    with db.read_only() as c:
++        total = int(db.scalar(c, "SELECT COUNT(*) FROM dbo.trips tr" + FILTER, **p) or 0)
++        rows = db.rows(c, SELECT + FILTER + " " + db.page_clause(c.dialect.name, "tr.start_time DESC, tr.id DESC",
++                                                                paging.offset(pageNumber, pageSize), pageSize), **p)
++    return envelope.page([trip_dto(r) for r in rows], total)
++
++
++@router.get("/summary")
++def summary(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++            deviceId: int | None = None, driverId: int | None = None, me: AuthPrincipal = Depends(require("track.read"))):
++    rng, p = _filter(me.tenant_id, frm, to, deviceId, driverId)
++    with db.read_only() as c:
++        mssql = c.dialect.name == "mssql"
++        dur = ("CAST(DATEDIFF(SECOND, tr.start_time, COALESCE(tr.end_time, :now)) AS bigint)" if mssql else
++               "CAST((julianday(COALESCE(tr.end_time, :now)) - julianday(tr.start_time)) * 86400 AS INTEGER)")
++        day = "CAST(tr.start_time AS date)" if mssql else "date(tr.start_time)"
++        t = db.one(c, "SELECT COUNT(*) AS trips, COALESCE(SUM(CASE WHEN tr.end_time IS NULL THEN 1 ELSE 0 END), 0) AS open_trips, "
++                      f"COALESCE(SUM(tr.distance_km), 0) AS distance, COALESCE(SUM({dur}), 0) AS duration, "
++                      "COALESCE(SUM(CAST(tr.driving_seconds AS bigint)), 0) AS driving, "
++                      "COALESCE(SUM(CAST(tr.idle_seconds AS bigint)), 0) AS idle, MAX(tr.max_speed_kmh) AS max_speed, "
++                      "COALESCE(SUM(CAST(tr.alarm_count AS int)), 0) AS alarms FROM dbo.trips tr" + FILTER,
++                   now=times.to_db(times.now()), **p)
++        days = db.rows(c, f"SELECT {day} AS day, COUNT(*) AS trips, COALESCE(SUM(tr.distance_km), 0) AS distance, "
++                          "COALESCE(SUM(CAST(tr.driving_seconds AS bigint)), 0) AS driving FROM dbo.trips tr" + FILTER +
++                       f" GROUP BY {day} ORDER BY {day}", **p)
++    count, dist, duration = int(t["trips"]), Decimal(str(t["distance"] or 0)), int(t["duration"] or 0)
++    return envelope.ok({
++        "from": times.format_api(rng.start), "to": times.format_api(rng.end), "tripCount": count,
++        "inProgressCount": int(t["open_trips"]), "totalDistanceKm": _dec(dist), "totalDurationSeconds": duration,
++        "totalDrivingSeconds": int(t["driving"]), "totalIdleSeconds": int(t["idle"]),
++        "avgDistanceKm": 0.0 if count == 0 else _dec(dist / count), "avgDurationSeconds": 0 if count == 0 else duration // count,
++        "maxSpeedKmh": t["max_speed"], "alarmCount": int(t["alarms"]),
++        "days": [{"day": str(d["day"])[:10], "tripCount": int(d["trips"]), "distanceKm": _dec(d["distance"]),
++                  "drivingSeconds": int(d["driving"])} for d in days]})
++
++
++@router.get("/{tid}")
++def get_trip(tid: int, me: AuthPrincipal = Depends(require("track.read"))):
++    with db.read_only() as c:
++        return envelope.ok({"trip": trip_dto(_load(c, me.tenant_id, tid)), "stops": _stops(c, me.tenant_id, tid)})
++
++
++@router.get("/{tid}/route")
++def route(tid: int, me: AuthPrincipal = Depends(require("track.read"))):
++    t = me.tenant_id
++    with db.read_only() as c:
++        trip = trip_dto(_load(c, t, tid))
++        start = times.parse_instant(trip["startTime"])
++        end = times.now() if trip["endTime"] is None else times.parse_instant(trip["endTime"])
++        rows = telemetry.positions(c, t, trip["deviceId"], start, end, MAX_ROUTE_POINTS + 1)
++        points = [{"deviceTime": _f(r["device_time"]), "lat": r["lat"], "lon": r["lon"], "speedKmh": r["speed_kmh"],
++                   "directionDeg": r["direction_deg"], "mileageKm": None if r["mileage_km"] is None else _dec(r["mileage_km"])}
++                  for r in rows[:MAX_ROUTE_POINTS]]
++        stops = _stops(c, t, tid)
++        events = alerts.for_device(c, t, trip["deviceId"], start, end + dt.timedelta(milliseconds=1), 500)
++    return envelope.ok({"trip": trip, "points": points, "truncated": len(rows) > MAX_ROUTE_POINTS, "stops": stops,
++                        "events": events})
++
++
++class TripRequest(BaseModel):
++    deviceId: int
++    driverId: int | None = None
++    startTime: dt.datetime
++    endTime: dt.datetime | None = None
++    startLat: float | None = Field(None, ge=-90, le=90)
++    startLon: float | None = Field(None, ge=-180, le=180)
++    endLat: float | None = Field(None, ge=-90, le=90)
++    endLon: float | None = Field(None, ge=-180, le=180)
++    distanceKm: Decimal | None = Field(None, ge=0, max_digits=10, decimal_places=3)
++    drivingSeconds: int | None = Field(None, ge=0)
++    idleSeconds: int | None = Field(None, ge=0)
++    maxSpeedKmh: float | None = Field(None, ge=0, le=500)
++    avgSpeedKmh: float | None = Field(None, ge=0, le=500)
++
++
++def _validate(conn, tenant_id: int, req: TripRequest) -> tuple[dt.datetime, dt.datetime | None]:
++    start = times.millis(times.as_utc(req.startTime))
++    end = None if req.endTime is None else times.millis(times.as_utc(req.endTime))
++    if end is not None and end < start:
++        raise ApiException(ErrorCode.INVALID_VALUE, "endTime must not be before startTime")
++    if start > times.now():
++        raise ApiException(ErrorCode.INVALID_VALUE, "startTime must not be in the future")
++    if not db.one(conn, "SELECT id FROM dbo.devices WHERE (:t = 0 OR tenant_id = :t) AND id = :i AND deleted_at IS NULL",
++                  t=tenant_id, i=req.deviceId):
++        raise ApiException(ErrorCode.INVALID_REFERENCE, "deviceId does not exist")
++    if req.driverId is not None and not db.one(
++            conn, "SELECT id FROM dbo.drivers WHERE (:t = 0 OR tenant_id = :t) AND id = :i AND deleted_at IS NULL",
++            t=tenant_id, i=req.driverId):
++        raise ApiException(ErrorCode.INVALID_REFERENCE, "driverId does not exist")
++    return start, end
++
++
++def _values(req: TripRequest, start, end) -> dict:
++    return {"device_id": req.deviceId, "driver_id": req.driverId, "start_time": times.to_db(start),
++            "end_time": None if end is None else times.to_db(end), "start_lat": req.startLat, "start_lon": req.startLon,
++            "end_lat": req.endLat, "end_lon": req.endLon, "distance_km": req.distanceKm or Decimal("0"),
++            "driving_seconds": req.drivingSeconds or 0, "idle_seconds": req.idleSeconds or 0,
++            "max_speed_kmh": req.maxSpeedKmh, "avg_speed_kmh": req.avgSpeedKmh}
++
++
++@router.post("")
++def create(req: TripRequest, me: AuthPrincipal = Depends(require("track.read", "trip.create"))):
++    # Java: class-level track.read AND method-level trip.create
++    if not (me.has("track.read") and me.has("trip.create")):
++        raise ApiException(ErrorCode.FORBIDDEN)
++    t = me.require_tenant()
++    with db.transaction() as c:
++        start, end = _validate(c, t, req)
++        tid = db.insert_returning_id(c, "trips", {"tenant_id": t, **_values(req, start, end), "stop_count": 0,
++                                                   "alarm_count": 0, "created_at": times.to_db(times.now())})
++        audit.record(c, t, me.user_id, "TRIP_CREATE", "TRIP", tid, None,
++                     {"deviceId": req.deviceId, "startTime": times.format_api(start)})
++        return envelope.created({"trip": trip_dto(_load(c, t, tid)), "stops": _stops(c, t, tid)})
++
++
++@router.put("/{tid}")
++def update(tid: int, req: TripRequest, me: AuthPrincipal = Depends(require("track.read", "trip.update"))):
++    if not (me.has("track.read") and me.has("trip.update")):
++        raise ApiException(ErrorCode.FORBIDDEN)
++    with db.transaction() as c:
++        before = _load(c, me.tenant_id, tid)
++        t = before["tenant_id"]
++        start, end = _validate(c, t, req)
++        v = _values(req, start, end)
++        sets = ", ".join(f"{k} = :{k}" for k in v)
++        db.execute(c, f"UPDATE dbo.trips SET {sets} WHERE id = :id", id=tid, **v)
++        audit.record(c, t, me.user_id, "TRIP_UPDATE", "TRIP", tid,
++                     {"deviceId": before["device_id"], "startTime": _f(before["start_time"])},
++                     {"deviceId": req.deviceId, "startTime": times.format_api(start)})
++        return envelope.ok({"trip": trip_dto(_load(c, t, tid)), "stops": _stops(c, t, tid)})
++
++
++@router.delete("/{tid}")
++def delete(tid: int, me: AuthPrincipal = Depends(require("track.read", "trip.delete"))):
++    if not (me.has("track.read") and me.has("trip.delete")):
++        raise ApiException(ErrorCode.FORBIDDEN)
++    with db.transaction() as c:
++        before = _load(c, me.tenant_id, tid)
++        db.execute(c, "DELETE FROM dbo.trip_stops WHERE trip_id = :id", id=tid)
++        db.execute(c, "DELETE FROM dbo.trips WHERE id = :id", id=tid)
++        audit.record(c, before["tenant_id"], me.user_id, "TRIP_DELETE", "TRIP", tid,
++                     {"deviceId": before["device_id"], "startTime": _f(before["start_time"])}, None)
++    return envelope.ok(None)
+diff --git a/app/polling/scheduler.py b/app/polling/scheduler.py
+index aa5a7b4..b8ca775 100644
+--- a/app/polling/scheduler.py
++++ b/app/polling/scheduler.py
+@@ -90,6 +90,25 @@ def poll_alarms() -> None:
+                 _alarms_fetched_until[key] = to
+ 
+ 
++def poll_trips() -> None:
++    from ..common import times
++    from ..modules import devices_repo, trip_builder
++    request_id_var.set("poll-trips")
++    floor = times.now() - get_settings().td("polling_trip_lookback")
++    for tenant_id in tenants_with_vendor():
++        try:
++            with db.read_only() as c:
++                linked = devices_repo.linked(devices_repo.find_all_active(c, tenant_id))
++        except Exception as e:
++            log.warning("Trip poll failed for tenant %s: %s", tenant_id, e)
++            continue
++        for d in linked:
++            try:
++                trip_builder.build(tenant_id, d, floor)
++            except Exception as e:
++                log.warning("Trip poll failed for device %s of tenant %s: %s", d["id"], tenant_id, e)
++
++
+ class Pollers:
+     """One daemon thread per job so a slow job never delays another (Spring used a 5-thread scheduler)."""
+ 
+@@ -111,7 +130,8 @@ class Pollers:
+     def start(self) -> None:
+         s = get_settings()
+         jobs = [("realtime", s.td("polling_realtime_interval").total_seconds(), poll_realtime),
+-                ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms)]
++                ("alarms", s.td("polling_alarm_interval").total_seconds(), poll_alarms),
++                ("trips", s.td("polling_trip_interval").total_seconds(), poll_trips)]
+         for name, interval, fn in jobs:
+             t = threading.Thread(target=self._loop, args=(name, interval, fn), name=f"poll-{name}", daemon=True)
+             t.start()
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 4c641c1..2a99e3a 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -57,6 +57,26 @@ CREATE TABLE dbo.device_driver_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT
+ CREATE TABLE dbo.alarm_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, alarm_id INTEGER, alarm_time TIMESTAMP,
+   action_type TEXT, step_no INTEGER, actor_user_id INTEGER, assignee_user_id INTEGER, note TEXT, command_id INTEGER,
+   is_automatic INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
++CREATE TABLE dbo.geofences (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vendor_path_id INTEGER, name TEXT,
++  shape_type TEXT, color TEXT, area_type INTEGER, enabled INTEGER DEFAULT 1, created_by INTEGER, created_at TIMESTAMP,
++  updated_at TIMESTAMP, deleted_at TIMESTAMP, rule_types TEXT, rule_param INTEGER, max_speed INTEGER, param_text TEXT,
++  select_type INTEGER, select_ids TEXT, threshold INTEGER, issued TEXT, is_global INTEGER, vendor_user_id INTEGER,
++  synced_at TIMESTAMP);
++CREATE TABLE dbo.geofence_points (geofence_id INTEGER, seq INTEGER, lon REAL, lat REAL);
++CREATE TABLE dbo.geofence_bindings (geofence_id INTEGER, target_type TEXT, target_id INTEGER);
++CREATE TABLE dbo.geofence_events (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, geofence_id INTEGER, device_id INTEGER,
++  event_type TEXT, event_time TIMESTAMP, lat REAL, lon REAL, speed_kmh REAL, duration_sec INTEGER);
++CREATE TABLE dbo.custom_voices (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vendor_voice_id INTEGER, name TEXT);
++CREATE TABLE dbo.alarm_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, name TEXT, handling_mode TEXT,
++  process_mode TEXT, auto_outcome TEXT, popup_enabled INTEGER, notify_enabled INTEGER, sound_enabled INTEGER, group_id INTEGER,
++  priority INTEGER, enabled INTEGER, created_at TIMESTAMP, updated_at TIMESTAMP);
++CREATE TABLE dbo.alarm_rule_types (rule_id INTEGER, alarm_type_id INTEGER);
++CREATE TABLE dbo.trips (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, driver_id INTEGER,
++  start_time TIMESTAMP, end_time TIMESTAMP, start_lat REAL, start_lon REAL, end_lat REAL, end_lon REAL, distance_km NUMERIC,
++  driving_seconds INTEGER, idle_seconds INTEGER, max_speed_kmh REAL, avg_speed_kmh REAL, stop_count INTEGER DEFAULT 0,
++  alarm_count INTEGER DEFAULT 0, created_at TIMESTAMP, dispatch_id INTEGER);
++CREATE TABLE dbo.trip_stops (id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER, tenant_id INTEGER, stop_type TEXT,
++  start_time TIMESTAMP, end_time TIMESTAMP, lat REAL, lon REAL, address TEXT);
+ CREATE TABLE dbo.protocols (code TEXT PRIMARY KEY, name TEXT);
+ CREATE TABLE dbo.device_models (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);
+ CREATE TABLE dbo.device_model_protocols (model_id INTEGER, protocol_code TEXT);
+diff --git a/tests/test_alarm_rules.py b/tests/test_alarm_rules.py
+new file mode 100644
+index 0000000..ca6c755
+--- /dev/null
++++ b/tests/test_alarm_rules.py
+@@ -0,0 +1,38 @@
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app.main import create_app
++from tests.test_monitor import headers
++
++B = "/safe-fare/api/v1/alarm-rules"
++
++
++def test_alarm_rule_crud_and_validation(seeded):
++    with seeded.begin() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('alarm.rule.read','','TENANT'), ('alarm.rule.create','','TENANT'), "
++                       "('alarm.rule.update','','TENANT'), ('alarm.rule.delete','','TENANT')"))
++        c.execute(text("INSERT INTO dbo.alarm_types (id, code, label, category, default_severity, is_active) VALUES "
++                       "(7,'DROWSY','Drowsy',1,2,1), (8,'PHONE','Phone',1,2,1)"))
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    req = {"name": "Hide phone", "handlingMode": "HIDE", "alarmTypeIds": [7, 8, 7]}
++    r = cl.post(B, json=req, headers=h)
++    assert r.status_code == 201, r.text
++    d = r.json()["data"]
++    assert [t["label"] for t in d["alarmTypes"]] == ["Drowsy", "Phone"] and d["priority"] == 100 and d["popupEnabled"] is True
++    rid = d["id"]
++    assert cl.post(B, json={**req, "handlingMode": "PROCESS"}, headers=h).status_code == 400            # needs processMode
++    assert cl.post(B, json={**req, "processMode": "AUTO"}, headers=h).status_code == 400                # only with PROCESS
++    assert cl.post(B, json={**req, "handlingMode": "PROCESS", "processMode": "MANUAL", "autoOutcome": "TEST"}, headers=h).status_code == 400
++    assert cl.post(B, json={**req, "alarmTypeIds": [999]}, headers=h).status_code == 400
++    assert cl.post(B, json={**req, "groupId": 42}, headers=h).status_code == 400
++    ok = cl.post(B, json={**req, "name": "Auto", "handlingMode": "PROCESS", "processMode": "AUTO", "autoOutcome": "TEST",
++                          "priority": 5}, headers=h)
++    assert ok.status_code == 201
++    lst = cl.get(B, headers=h).json()
++    assert lst["total"] == 2 and lst["data"][0]["name"] == "Auto"                                         # priority 5 first
++    assert cl.get(f"{B}?handlingMode=PROCESS", headers=h).json()["total"] == 1
++    u = cl.put(f"{B}/{rid}", json={**req, "name": "Renamed", "alarmTypeIds": [8], "enabled": False}, headers=h).json()["data"]
++    assert u["name"] == "Renamed" and u["enabled"] is False and [t["id"] for t in u["alarmTypes"]] == [8]
++    assert cl.delete(f"{B}/{rid}", headers=h).status_code == 200
++    assert cl.get(f"{B}/{rid}", headers=h).status_code == 404
+diff --git a/tests/test_geofences.py b/tests/test_geofences.py
+new file mode 100644
+index 0000000..b77619c
+--- /dev/null
++++ b/tests/test_geofences.py
+@@ -0,0 +1,72 @@
++import json
++
++import httpx
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app.common import times
++from app.main import create_app
++from tests.test_monitor import headers, install
++
++B = "/safe-fare/api/v1/geofences"
++PTS = [{"lat": 12.9, "lon": 77.5}, {"lat": 12.95, "lon": 77.6}, {"lat": 12.9, "lon": 77.7}]
++
++
++def test_geofence_create_list_update_delete_and_events(with_devices):
++    with with_devices.begin() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('geofence.read','','TENANT'), ('geofence.create','','TENANT'), "
++                       "('geofence.update','','TENANT'), ('geofence.delete','','TENANT')"))
++    state = {"fences": [], "added": None, "removed": []}
++    path = {"pathId": 501, "pathName": "Depot", "pathType": 0, "ruleType": "3", "param": 0, "color": "2", "areaType": 1,
++            "pointList": [{"pointId": i, "oriLat": p["lat"], "oriLon": p["lon"]} for i, p in enumerate(PTS)]}
++
++    def vendor(req: httpx.Request):
++        p = req.url.path
++        if p.endswith("/path/add"):
++            state["added"] = json.loads(req.content)
++            state["fences"] = [path]
++            return httpx.Response(200, json={"code": 200, "msg": "ok", "data": None})
++        if p.endswith("/path/list"):
++            return httpx.Response(200, json={"code": 200, "msg": "ok", "data": state["fences"]})
++        if p.endswith("/path/one"):
++            return httpx.Response(200, json={"code": 200, "msg": "ok", "data": state["fences"][0]})
++        if p.endswith("/path/modify"):
++            state["fences"] = [{**path, "pathName": json.loads(req.content)["pathName"]}]
++            return httpx.Response(200, json={"code": 200, "msg": "ok", "data": None})
++        if p.endswith("/path/remove"):
++            state["removed"].append(req.url.params["ids"])
++            return httpx.Response(200, json={"code": 200, "msg": "ok", "data": None})
++        return httpx.Response(200, json={"code": 200, "data": None})
++    install(vendor)
++    c = TestClient(create_app(start_pollers=False))
++    h = headers(c)
++    req = {"name": "Depot", "shape": "AREA", "ruleTypes": [3], "ruleParam": 0, "points": PTS}
++    r = c.post(B, json=req, headers=h)
++    assert r.status_code == 201, r.text
++    d = r.json()["data"]
++    assert d["vendorPathId"] == 501 and d["color"] == "#43CF7C" and len(d["points"]) == 3 and d["ruleTypes"] == [3]
++    assert state["added"]["pathType"] == 0 and state["added"]["ruleType"] == "3" and len(state["added"]["pointList"]) == 3
++    gid = d["id"]
++    lst = c.get(B, headers=h).json()
++    assert lst["extend"]["source"] == "VENDOR" and lst["data"][0]["name"] == "Depot"
++    assert c.get(f"{B}/{gid}", headers=h).json()["data"]["id"] == gid
++    u = c.put(f"{B}/{gid}", json={**req, "name": "Depot 2"}, headers=h).json()["data"]
++    assert u["name"] == "Depot 2"
++    # validation
++    assert c.post(B, json={**req, "ruleTypes": [1]}, headers=h).status_code == 400          # rule 1 is LINE-only
++    assert c.post(B, json={**req, "ruleParam": None}, headers=h).status_code == 400
++    assert c.post(B, json={**req, "points": PTS[:2]}, headers=h).status_code == 400
++    assert c.post(B, json={**req, "bindType": "GROUP"}, headers=h).status_code == 400
++    # events + summary
++    with with_devices.begin() as conn:
++        for ty in ("ENTER", "ENTER", "EXIT"):
++            conn.execute(text("INSERT INTO dbo.geofence_events (tenant_id, geofence_id, device_id, event_type, event_time) "
++                              "VALUES (1, :g, 1, :ty, :now)"), {"g": gid, "ty": ty, "now": times.to_db(times.now())})
++    ev = c.get(f"{B}/events", headers=h).json()
++    assert ev["total"] == 3 and ev["data"][0]["geofenceName"] == "Depot 2" and ev["data"][0]["deviceName"] == "bus-1"
++    assert c.get(f"{B}/events/summary", headers=h).json()["data"]["byType"] == {
++        "ENTER": 2, "EXIT": 1, "INCOMPLETE": 0, "OFFSET": 0, "OVERSPEED": 0}
++    assert c.get(f"{B}/events?eventType=BAD", headers=h).status_code == 400
++    # delete
++    assert c.delete(f"{B}/{gid}", headers=h).status_code == 200 and state["removed"] == ["501"]
++    assert c.get(f"{B}/{gid}", headers=h).status_code == 404
+diff --git a/tests/test_track.py b/tests/test_track.py
+new file mode 100644
+index 0000000..6043683
+--- /dev/null
++++ b/tests/test_track.py
+@@ -0,0 +1,36 @@
++import httpx
++from fastapi.testclient import TestClient
++
++from app.main import create_app
++from tests.test_monitor import headers, install
++
++U = "/safe-fare/api/v1/devices/1/track?from=2026-10-31T00:00:00Z&to=2026-10-31T23:00:00Z"
++
++
++def test_track_vendor_persist_then_local(with_devices):
++    state = {"down": False}
++
++    def vendor(req: httpx.Request):
++        if state["down"]:
++            return httpx.Response(200, json={"code": 503, "msg": "Rate limit exceeded. Please retry in 5 seconds."})
++        assert req.url.params["queryParam"] == "863000000001" and req.url.params["posStatus"] == "0"
++        pts = [{"devTime": "2026-10-31 12:00:00", "lat": 12.97, "lon": 77.59, "speed": 40, "direct": 90, "mileage": 1.2345,
++                "positionState": 1, "power": "80", "stopTime": 0, "typeAlarm": ""},
++               {"devTime": "2026-10-31 12:00:10", "lat": 12.98, "lon": 77.60, "speed": 42, "positionState": 1}]
++        return httpx.Response(200, json={"code": 200, "msg": "ok", "data": {
++            "trackList": pts, "relativeMileage": 3.5, "firstTime": "2026-10-31 12:00:00", "lastTime": "2026-10-31 12:00:10"}})
++    install(vendor)
++    c = TestClient(create_app(start_pollers=False))
++    h = headers(c)
++    r = c.get(U, headers=h).json()
++    assert r["extend"]["source"] == "VENDOR" and r["data"]["pointCount"] == 2 and r["data"]["relativeMileageKm"] == 3.5
++    p0 = r["data"]["points"][0]
++    assert p0["deviceTime"] == "2026-10-31T12:00:00+05:30" and p0["mileageKm"] == 1.235 and p0["batteryPct"] == 80
++    state["down"] = True
++    r2 = c.get(U, headers=h).json()
++    assert r2["extend"]["source"] == "LOCAL" and r2["data"]["pointCount"] == 2
++    # vendor down and nothing stored for UNLOCATED -> DATA_UNAVAILABLE (same as the Java service)
++    assert c.get(U + "&positionFilter=UNLOCATED", headers=h).json()["extend"]["errorCode"] == "DATA_UNAVAILABLE"
++    assert c.get(U.replace("2026-10-31T23", "2026-12-31T23"), headers=h).status_code == 400
++    assert c.get(U + "&positionFilter=X", headers=h).status_code == 400
++    assert c.get(U.replace("/1/", "/99/"), headers=h).status_code == 404
+diff --git a/tests/test_trip_builder.py b/tests/test_trip_builder.py
+new file mode 100644
+index 0000000..d90eabb
+--- /dev/null
++++ b/tests/test_trip_builder.py
+@@ -0,0 +1,50 @@
++import datetime as dt
++
++import httpx
++from sqlalchemy import text
++
++from app import db
++from app.common import times
++from app.modules import devices_repo, trip_builder as tb
++from tests.test_monitor import install
++
++
++def P(minutes, lat, speed, base):
++    return tb.Point(base + dt.timedelta(minutes=minutes), lat, 77.5, speed)
++
++
++def test_segments_split_on_stop_gap_and_min_distance():
++    base = dt.datetime(2026, 10, 31, 6, 0, tzinfo=dt.timezone.utc)
++    pts = [P(0, 12.900, 0, base), P(1, 12.905, 40, base), P(2, 12.910, 40, base), P(3, 12.915, 40, base),
++           P(4, 12.915, 0, base),
++           P(20, 12.915, 0, base),                       # 16 min stationary -> first trip ends
++           P(21, 12.920, 30, base), P(22, 12.9245, 30, base)]   # ~0.5 km -> kept (open)
++    segs = tb.segments(pts, base + dt.timedelta(minutes=23))
++    assert len(segs) == 2
++    first = segs[0]
++    assert first.end is not None and first.distance_km > 1 and first.max_speed == 40 and first.driving_seconds > 0
++    assert segs[1].end is None                          # still within 5 min of "now" -> in progress
++    tiny = tb.segments([P(0, 12.9, 10, base), P(1, 12.9001, 10, base)], base + dt.timedelta(hours=1))
++    assert tiny == []                                   # < 0.2 km
++
++
++def test_build_writes_once_from_vendor_track(with_devices):
++    now = times.now()
++    vend_tz = dt.timezone(dt.timedelta(hours=5, minutes=30))
++    pts = []
++    for i in range(6):
++        t = (now - dt.timedelta(minutes=40) + dt.timedelta(minutes=i)).astimezone(vend_tz).strftime("%Y-%m-%d %H:%M:%S")
++        pts.append({"devTime": t, "lat": 12.90 + i * 0.004, "lon": 77.5, "speed": 40, "positionState": 1})
++
++    def vendor(req: httpx.Request):
++        return httpx.Response(200, json={"code": 200, "msg": "ok", "data": {"trackList": pts}})
++    install(vendor)
++    with db.read_only() as c:
++        dev = devices_repo.linked(devices_repo.find_all_active(c, 1))[0]
++    assert tb.build(1, dev, now - dt.timedelta(hours=24)) == 1
++    with with_devices.begin() as c:
++        row = c.execute(text("SELECT distance_km, end_time FROM dbo.trips")).one()
++    assert float(row[0]) > 0.5 and row[1] is not None
++    tb.build(1, dev, now - dt.timedelta(hours=24))      # second run continues after the last trip: no duplicate
++    with with_devices.begin() as c:
++        assert c.execute(text("SELECT COUNT(*) FROM dbo.trips")).scalar() == 1
+diff --git a/tests/test_trips.py b/tests/test_trips.py
+new file mode 100644
+index 0000000..3ba9a27
+--- /dev/null
++++ b/tests/test_trips.py
+@@ -0,0 +1,49 @@
++import datetime as dt
++
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app.common import times
++from app.main import create_app
++from tests.test_monitor import headers
++
++B = "/safe-fare/api/v1/trips"
++
++
++def test_trip_crud_summary_route(with_devices):
++    with with_devices.begin() as c:
++        c.execute(text("INSERT INTO dbo.permissions VALUES ('trip.create','','TENANT'), ('trip.update','','TENANT'), "
++                       "('trip.delete','','TENANT')"))
++        c.execute(text("INSERT INTO dbo.drivers (tenant_id, name) VALUES (1, 'Ravi')"))
++        for i in range(3):
++            c.execute(text("INSERT INTO dbo.device_positions (tenant_id, device_id, device_time, lat, lon, speed_kmh) "
++                           "VALUES (1, 1, :t, 12.9, 77.5, 30)"),
++                      {"t": times.to_db(times.now() - dt.timedelta(hours=3) + dt.timedelta(minutes=i))})
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    start = (times.now() - dt.timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
++    end = (times.now() - dt.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
++    body = {"deviceId": 1, "driverId": 1, "startTime": start, "endTime": end, "distanceKm": 12.5, "drivingSeconds": 3000,
++            "idleSeconds": 600, "maxSpeedKmh": 70, "avgSpeedKmh": 40}
++    r = cl.post(B, json=body, headers=h)
++    assert r.status_code == 201, r.text
++    t = r.json()["data"]["trip"]
++    assert t["distanceKm"] == 12.5 and t["durationSeconds"] == 7200 and t["inProgress"] is False and t["driverName"] == "Ravi"
++    tid = t["id"]
++    open_trip = cl.post(B, json={"deviceId": 1, "startTime": start}, headers=h).json()["data"]["trip"]
++    assert open_trip["inProgress"] is True
++    assert cl.post(B, json={**body, "endTime": "2020-01-01T00:00:00Z"}, headers=h).status_code == 400
++    assert cl.post(B, json={**body, "startTime": "2999-01-01T00:00:00Z", "endTime": None}, headers=h).status_code == 400
++    assert cl.post(B, json={**body, "deviceId": 99}, headers=h).status_code == 400
++    assert cl.post(B, json={**body, "driverId": 99}, headers=h).status_code == 400
++    lst = cl.get(B, headers=h).json()
++    assert lst["total"] == 2 and cl.get(f"{B}?deviceId=99", headers=h).json()["total"] == 0
++    s = cl.get(f"{B}/summary", headers=h).json()["data"]
++    assert s["tripCount"] == 2 and s["inProgressCount"] == 1 and s["totalDistanceKm"] == 12.5
++    assert s["totalDrivingSeconds"] == 3000 and s["maxSpeedKmh"] == 70 and len(s["days"]) >= 1
++    rt = cl.get(f"{B}/{tid}/route", headers=h).json()["data"]
++    assert len(rt["points"]) == 3 and rt["truncated"] is False
++    u = cl.put(f"{B}/{tid}", json={**body, "distanceKm": 20}, headers=h).json()["data"]["trip"]
++    assert u["distanceKm"] == 20
++    assert cl.delete(f"{B}/{tid}", headers=h).status_code == 200
++    assert cl.get(f"{B}/{tid}", headers=h).status_code == 404
+-- 
+2.43.0
+

@@ -8,17 +8,18 @@
 | Auth: login / refresh (rotation + reuse detection) / logout, lockout | auth/* | ✅ done |
 | /me: profile, password, menus, permissions, preferences | user/Me*, menu/Screen* | ✅ done |
 | Realtime monitor (3.1) + realtime poller | monitor/MonitorService, polling | ✅ done |
-| Track playback (3.2) | monitor/TrackService | ⏳ next |
+| Track playback (3.2) | monitor/TrackService | ✅ done, tested |
 | Groups (create/list/fallback tested); devices, transfer, asset tree, renewals (written, NOT yet tested) | asset/* | 🟡 |
 | Vendor users | vendoruser/* | 🟡 written, not tested |
 | Alarms (AI + routine + recent), alarm poller, new-alarm notifications | alarm/*, polling | ✅ done (AI path + poller tested; routine paths share code, not separately tested) |
 | Alerts: search, ranking, workflow, 5-step flow, event markers | alert/* | ✅ done, tested |
 | Reference data + static status catalog | reference/* | ✅ done, tested |
 | Users / roles / permissions / menus admin, tenants (platform) | user/*, role/*, menu/*, platform/* | ⏳ |
-| Trips + trip builder | trip/* | ⏳ |
+| Trips CRUD/summary/route + trip builder + trip poller | trip/* | ✅ done, tested |
 | Dispatch, driver app, workforce | dispatch/*, driverapp/*, workforce/* | ⏳ |
 | Sensors, BMS, passenger ledger, stop visits | sensor/* (2910 lines) | ⏳ |
-| Geofences + events, alarm rules | geofence/*, alarmrule/* | ⏳ |
+| Geofences (vendor /path/*) + events + summary | geofence/* | ✅ done, tested (voice broadcasts: VOICE mode needs custom_voices rows; voice module not ported yet) |
+| Alarm rules | alarmrule/* | ✅ done, tested |
 | Reports (+ Excel/PDF export), dashboard, safety, mobile | report/* (3887 lines), dashboard/*, safety/*, mobile/* | ⏳ |
 | Notifications + push tokens | notification/* | ✅ done, tested |
 | Commands, video, voice, audit log API, assistant, search | command/*, video/*, voice/*, … | ⏳ |

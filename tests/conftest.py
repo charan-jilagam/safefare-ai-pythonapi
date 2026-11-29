@@ -57,6 +57,26 @@ CREATE TABLE dbo.device_driver_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT
 CREATE TABLE dbo.alarm_actions (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, alarm_id INTEGER, alarm_time TIMESTAMP,
   action_type TEXT, step_no INTEGER, actor_user_id INTEGER, assignee_user_id INTEGER, note TEXT, command_id INTEGER,
   is_automatic INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE dbo.geofences (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vendor_path_id INTEGER, name TEXT,
+  shape_type TEXT, color TEXT, area_type INTEGER, enabled INTEGER DEFAULT 1, created_by INTEGER, created_at TIMESTAMP,
+  updated_at TIMESTAMP, deleted_at TIMESTAMP, rule_types TEXT, rule_param INTEGER, max_speed INTEGER, param_text TEXT,
+  select_type INTEGER, select_ids TEXT, threshold INTEGER, issued TEXT, is_global INTEGER, vendor_user_id INTEGER,
+  synced_at TIMESTAMP);
+CREATE TABLE dbo.geofence_points (geofence_id INTEGER, seq INTEGER, lon REAL, lat REAL);
+CREATE TABLE dbo.geofence_bindings (geofence_id INTEGER, target_type TEXT, target_id INTEGER);
+CREATE TABLE dbo.geofence_events (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, geofence_id INTEGER, device_id INTEGER,
+  event_type TEXT, event_time TIMESTAMP, lat REAL, lon REAL, speed_kmh REAL, duration_sec INTEGER);
+CREATE TABLE dbo.custom_voices (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, vendor_voice_id INTEGER, name TEXT);
+CREATE TABLE dbo.alarm_rules (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, name TEXT, handling_mode TEXT,
+  process_mode TEXT, auto_outcome TEXT, popup_enabled INTEGER, notify_enabled INTEGER, sound_enabled INTEGER, group_id INTEGER,
+  priority INTEGER, enabled INTEGER, created_at TIMESTAMP, updated_at TIMESTAMP);
+CREATE TABLE dbo.alarm_rule_types (rule_id INTEGER, alarm_type_id INTEGER);
+CREATE TABLE dbo.trips (id INTEGER PRIMARY KEY AUTOINCREMENT, tenant_id INTEGER, device_id INTEGER, driver_id INTEGER,
+  start_time TIMESTAMP, end_time TIMESTAMP, start_lat REAL, start_lon REAL, end_lat REAL, end_lon REAL, distance_km NUMERIC,
+  driving_seconds INTEGER, idle_seconds INTEGER, max_speed_kmh REAL, avg_speed_kmh REAL, stop_count INTEGER DEFAULT 0,
+  alarm_count INTEGER DEFAULT 0, created_at TIMESTAMP, dispatch_id INTEGER);
+CREATE TABLE dbo.trip_stops (id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER, tenant_id INTEGER, stop_type TEXT,
+  start_time TIMESTAMP, end_time TIMESTAMP, lat REAL, lon REAL, address TEXT);
 CREATE TABLE dbo.protocols (code TEXT PRIMARY KEY, name TEXT);
 CREATE TABLE dbo.device_models (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT);
 CREATE TABLE dbo.device_model_protocols (model_id INTEGER, protocol_code TEXT);
