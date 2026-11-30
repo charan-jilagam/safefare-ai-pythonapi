@@ -22,13 +22,13 @@
 | Geofences (vendor /path/*) + events + summary | geofence/* | ✅ done, tested (voice broadcasts: VOICE mode needs custom_voices rows; voice module not ported yet) |
 | Alarm rules | alarmrule/* | ✅ done, tested |
 | Safety: analytics, heatmap, false positives, vehicle/driver scores, driver events + driver-app safety/poll | safety/*, driverapp | ✅ done, tested (SQLite stand-in) |
-| Reports (+ Excel/PDF export), dashboard, mobile | report/* (3887 lines), dashboard/*, mobile/* | ⏳ |
+| Dashboard (overview, fleet health, trends, vehicle summary), mobile app API, assistant (rule based), global search | dashboard/*, mobile/*, assistant/*, search/* | ✅ done, tested (SQLite stand-in) |
+| Reports (+ Excel/PDF export) | report/* (3887 lines) | ⏳ |
 | Notifications + push tokens | notification/* | ✅ done, tested |
 | Audit log API | audit/AuditController | ✅ done, tested |
 | Commands (29 types, send, result refresh, 8.1 properties, 8.30 pass-through) | command/* | ✅ done, tested |
 | Video: recordings, calendar, export jobs (+ export poller), SDK token, embed | video/*, VendorPoller.pollExports | ✅ done, tested |
 | Custom voices (list, upload WAV, fence voices) | voice/* | ✅ done, tested (geofence VOICE mode now has its voice rows) |
-| Assistant, search | assistant/*, search/* | ⏳ |
 
 Porting recipe for each remaining module (keeps behaviour identical):
 1. `modules/<name>.py` with an `APIRouter(prefix="/api/v1/...")`; endpoints are plain `def` (run in the thread pool).

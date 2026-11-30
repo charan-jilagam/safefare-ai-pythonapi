@@ -1,0 +1,905 @@
+From 2a228e68cf3a44e3163c93821e01035831b2a5a8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 12:58:44 +0530
+Subject: [PATCH] Port dashboard, fleet health, mobile API, assistant and
+ global search
+
+Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_018vXEMcKhD5t6J2xfTSqdBE
+---
+ PORTING_STATUS.md        |   4 +-
+ app/main.py              |   4 +-
+ app/modules/assistant.py | 119 ++++++++++++++
+ app/modules/dashboard.py | 324 +++++++++++++++++++++++++++++++++++++++
+ app/modules/mobile.py    | 189 +++++++++++++++++++++++
+ app/modules/search.py    |  74 +++++++++
+ tests/test_dashboard.py  | 106 +++++++++++++
+ 7 files changed, 816 insertions(+), 4 deletions(-)
+ create mode 100644 app/modules/assistant.py
+ create mode 100644 app/modules/dashboard.py
+ create mode 100644 app/modules/mobile.py
+ create mode 100644 app/modules/search.py
+ create mode 100644 tests/test_dashboard.py
+
+diff --git a/PORTING_STATUS.md b/PORTING_STATUS.md
+index 6e73665..dd6993e 100644
+--- a/PORTING_STATUS.md
++++ b/PORTING_STATUS.md
+@@ -22,13 +22,13 @@
+ | Geofences (vendor /path/*) + events + summary | geofence/* | ✅ done, tested (voice broadcasts: VOICE mode needs custom_voices rows; voice module not ported yet) |
+ | Alarm rules | alarmrule/* | ✅ done, tested |
+ | Safety: analytics, heatmap, false positives, vehicle/driver scores, driver events + driver-app safety/poll | safety/*, driverapp | ✅ done, tested (SQLite stand-in) |
+-| Reports (+ Excel/PDF export), dashboard, mobile | report/* (3887 lines), dashboard/*, mobile/* | ⏳ |
++| Dashboard (overview, fleet health, trends, vehicle summary), mobile app API, assistant (rule based), global search | dashboard/*, mobile/*, assistant/*, search/* | ✅ done, tested (SQLite stand-in) |
++| Reports (+ Excel/PDF export) | report/* (3887 lines) | ⏳ |
+ | Notifications + push tokens | notification/* | ✅ done, tested |
+ | Audit log API | audit/AuditController | ✅ done, tested |
+ | Commands (29 types, send, result refresh, 8.1 properties, 8.30 pass-through) | command/* | ✅ done, tested |
+ | Video: recordings, calendar, export jobs (+ export poller), SDK token, embed | video/*, VendorPoller.pollExports | ✅ done, tested |
+ | Custom voices (list, upload WAV, fence voices) | voice/* | ✅ done, tested (geofence VOICE mode now has its voice rows) |
+-| Assistant, search | assistant/*, search/* | ⏳ |
+ 
+ Porting recipe for each remaining module (keeps behaviour identical):
+ 1. `modules/<name>.py` with an `APIRouter(prefix="/api/v1/...")`; endpoints are plain `def` (run in the thread pool).
+diff --git a/app/main.py b/app/main.py
+index f5dc857..d15b840 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,10 +14,10 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
+ from .common import audit, envelope
+ from .common.errors import ApiException, ErrorCode
+ from .config import get_settings
+-from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, drivers, vehicles, maintenance, commands, video, voices, workforce, dispatch, driverapp, safety, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
++from .modules import alarm_rules, alarms, alerts, assets, geofences, track, trips, users, roles, menus_admin, drivers, vehicles, maintenance, commands, video, voices, workforce, dispatch, driverapp, safety, dashboard, mobile, assistant, search, platform, audit_logs, auth, me, monitor, notifications, reference, vendor_users
+ 
+ log = logging.getLogger("safefare")
+-ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, workforce.router, dispatch.router, driverapp.router, safety.router, drivers.router, vehicles.router, maintenance.router, commands.router, video.router, voices.router, platform.router, audit_logs.router]
++ROUTERS = [auth.router, me.router, monitor.router, assets.router, vendor_users.router, reference.router, notifications.router, alarms.router, alerts.router, track.router, geofences.router, alarm_rules.router, trips.router, users.router, roles.router, menus_admin.router, workforce.router, dispatch.router, driverapp.router, safety.router, dashboard.router, mobile.router, assistant.router, search.router, drivers.router, vehicles.router, maintenance.router, commands.router, video.router, voices.router, platform.router, audit_logs.router]
+ 
+ 
+ def _details(code: ErrorCode, field_errors=None) -> dict:
+diff --git a/app/modules/assistant.py b/app/modules/assistant.py
+new file mode 100644
+index 0000000..ecbed60
+--- /dev/null
++++ b/app/modules/assistant.py
+@@ -0,0 +1,119 @@
++"""Fleet assistant (/api/v1/assistant): keyword-intent answers built from live dashboard / safety / workforce data.
++Rule based (no LLM), so every answer is flagged `simulated: true` exactly as the Java service does."""
++from __future__ import annotations
++
++import datetime as dt
++
++from fastapi import APIRouter, Depends
++from pydantic import BaseModel, Field
++
++from .. import db
++from ..common import envelope, times
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from . import dashboard, drivers, safety, workforce
++
++router = APIRouter(prefix="/api/v1/assistant", tags=["assistant"])
++PROMPTS = [
++    ("How many vehicles are online right now?", "FLEET_STATUS"), ("Show today's open safety alerts", "OPEN_ALERTS"),
++    ("How many trips are active?", "ACTIVE_TRIPS"), ("Which drivers have the lowest safety scores?", "RISKY_DRIVERS"),
++    ("Whose driving licence expires soon?", "LICENCE_EXPIRY"), ("Who is on leave or available today?", "DRIVER_AVAILABILITY"),
++    ("Are any devices offline or low on battery?", "DEVICE_HEALTH"), ("Give me a fleet summary", "OVERVIEW")]
++RULES = [("LICENCE_EXPIRY", ("licence", "license")),
++         ("RISKY_DRIVERS", ("risky", "riskiest", "worst", "score", "dangerous", "unsafe")),
++         ("DRIVER_AVAILABILITY", ("leave", "available", "availability", "absent", "roster")),
++         ("ACTIVE_TRIPS", ("trip", "dispatch", "journey", "on the road")),
++         ("OPEN_ALERTS", ("alert", "alarm", "event", "incident", "violation", "fatigue", "distraction", "collision")),
++         ("DEVICE_HEALTH", ("health", "battery", "stale", "not reporting", "signal", "expir", "maintenance", "insurance")),
++         ("FLEET_STATUS", ("online", "offline", "how many vehicle", "vehicles", "fleet status", "parked", "driving", "idle")),
++         ("OVERVIEW", ("summary", "overview", "dashboard", "status"))]
++LICENCE_DAYS = 30
++
++
++class AskRequest(BaseModel):
++    question: str = Field(min_length=1, max_length=500, pattern=r"\S")
++
++
++def classify(question: str | None) -> str:
++    q = (question or "").lower()
++    return next((intent for intent, words in RULES if any(w in q for w in words)), "HELP")
++
++
++def _answer(question, intent, text, data):
++    return {"question": question, "intent": intent, "answer": text, "data": data, "simulated": True,
++            "suggestions": [t for t, i in PROMPTS if i != intent][:3]}
++
++
++def _denied(question, intent, what):
++    return _answer(question, intent, f"You do not have permission to view {what}.", None)
++
++
++def ask(conn, me: AuthPrincipal, question: str) -> dict:
++    intent, t = classify(question), me.tenant_id
++    if intent == "FLEET_STATUS":
++        v = dashboard.vehicles(conn, t)
++        return _answer(question, intent, f"{v['online']} of {v['total']} vehicles are online ({v['driving']} driving, "
++                       f"{v['idling']} idling, {v['parked']} parked); {v['offline']} offline, {v['neverOnline']} never reported "
++                       f"and {v['expired']} with an expired service.", v)
++    if intent == "OPEN_ALERTS":
++        if not me.has("alarm.read"):
++            return _denied(question, intent, "alerts")
++        s = dashboard.safety_summary(conn, t, None, None)
++        latest = "; ".join(f"{a['alarmName']} on {a['deviceName']}" for a in s["latestOpen"][:3])
++        return _answer(question, intent, f"Today there are {s['total']} safety events, {s['open']} still open and "
++                       f"{s['severe']} severe." + (f" Latest open: {latest}." if latest else ""), s)
++    if intent == "ACTIVE_TRIPS":
++        a = dashboard.active_trips(conn, t)
++        return _answer(question, intent, f"{a['tripsInProgress']} trips are in progress ({a['dispatchesInProgress']} dispatched "
++                       f"trips). {a['dispatchesToday']} dispatches are scheduled today; {a['tripsToday']} trips recorded today "
++                       f"covering {a['distanceTodayKm']} km.", a)
++    if intent == "RISKY_DRIVERS":
++        if not (me.has("alarm.read") or me.has("driver.read")):
++            return _denied(question, intent, "driver safety scores")
++        rng = safety._range(None, None)
++        lowest = safety._sorted_scores(safety.driver_scores_rows(conn, t, rng, None))[:3]
++        text = ("There are no active drivers to score yet." if not lowest else "Lowest safety scores over the last 30 days: "
++                + "; ".join(f"{s['name']} {s['score']} ({s['grade']}, {s['alarmCount']} alarms)" for s in lowest) + ".")
++        return _answer(question, intent, text, lowest)
++    if intent == "LICENCE_EXPIRY":
++        until = times.today_utc() + dt.timedelta(days=LICENCE_DAYS)
++        rows = db.rows(conn, drivers.COLUMNS + " WHERE (:t = 0 OR tenant_id = :t) AND deleted_at IS NULL "
++                                               "AND licence_expires_on IS NOT NULL AND licence_expires_on <= :u "
++                                               "ORDER BY licence_expires_on, name", t=t, u=until)
++        dtos = [drivers.driver_dto(r, None) for r in rows]
++        text = ("No driving licence expires within the next 30 days." if not dtos else
++                f"{len(dtos)} licence(s) expired or expiring within 30 days: "
++                + ", ".join(f"{d['name']} ({d['licence']['expiresOn']})" for d in dtos[:5]) + ".")
++        return _answer(question, intent, text, dtos)
++    if intent == "DRIVER_AVAILABILITY":
++        if not me.has("driver.read"):
++            return _denied(question, intent, "driver availability")
++        a = workforce.availability_overview(conn, t, None)
++        c = a["counts"]
++        return _answer(question, intent, f"Of {c['TOTAL']} active drivers today: {c['AVAILABLE']} available, {c['ASSIGNED']} "
++                       f"assigned, {c['ON_SHIFT']} on shift, {c['ON_TRIP']} on a trip and {c['ON_LEAVE']} on leave.", a)
++    if intent == "DEVICE_HEALTH":
++        h = dashboard.device_health(conn, t)
++        return _answer(question, intent, f"{h['online']} devices online, {h['offline']} offline, {h['neverOnline']} never "
++                       f"reported; {h['staleOver24h']} have not reported for 24 h and {h['lowBattery']} are below 20% battery. "
++                       f"{h['serviceExpiring30Days']} service expiries, {h['insuranceDue30Days']} insurance and "
++                       f"{h['maintenanceDue30Days']} maintenance dates fall within 30 days.", h)
++    if intent == "OVERVIEW":
++        o = dashboard.overview(conn, me)
++        return _answer(question, intent, f"Fleet summary: {o['vehicles']['total']} vehicles ({o['vehicles']['online']} online), "
++                       f"{o['trips']['tripsInProgress']} trips in progress, {o['safety']['total']} safety events today "
++                       f"({o['safety']['open']} open), {o['operations']['pendingLeaveRequests']} pending leave and "
++                       f"{o['operations']['pendingSwapRequests']} pending swap requests.", o)
++    return _answer(question, intent, "I can answer questions about vehicle status, safety alerts, trips, driver safety scores, "
++                   "licence expiry, driver availability and device health. Try one of the suggestions.", None)
++
++
++@router.get("/prompts")
++def prompts(me: AuthPrincipal = Depends(require("device.read"))):
++    return envelope.listing([{"text": t, "intent": i} for t, i in PROMPTS])
++
++
++@router.post("/ask")
++def ask_ep(body: AskRequest, me: AuthPrincipal = Depends(require("device.read"))):
++    with db.read_only() as c:
++        return envelope.ok(ask(c, me, body.question))
+diff --git a/app/modules/dashboard.py b/app/modules/dashboard.py
+new file mode 100644
+index 0000000..dc70c99
+--- /dev/null
++++ b/app/modules/dashboard.py
+@@ -0,0 +1,324 @@
++"""Dashboard (/api/v1/dashboard/*, /api/v1/devices/{id}/summary) and fleet health."""
++from __future__ import annotations
++
++import datetime as dt
++from decimal import Decimal
++
++from fastapi import APIRouter, Depends, Query
++
++from .. import db
++from ..common import envelope, ranges, times
++from ..common.errors import ApiException, ErrorCode
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++from . import alerts, dispatch, drivers, safety
++
++router = APIRouter(prefix="/api/v1", tags=["dashboard"])
++STATUS = ("CASE WHEN ls.status_code = 4 OR (d.expires_at IS NOT NULL AND d.expires_at < :now) THEN 'EXPIRED' "
++          "WHEN ls.status_code IS NULL OR ls.status_code = 3 THEN 'NEVER_ONLINE' WHEN ls.status_code = 0 THEN 'OFFLINE' "
++          "WHEN ls.status_code = 1 THEN 'DRIVING' WHEN ls.status_code = 2 THEN 'PARKED' ELSE 'IDLING' END")
++STATUSES = ["DRIVING", "IDLING", "PARKED", "OFFLINE", "NEVER_ONLINE", "EXPIRED"]
++LABELS = {"DRIVING": "Driving", "IDLING": "Idling", "PARKED": "Parked", "OFFLINE": "Offline", "NEVER_ONLINE": "Never online",
++          "EXPIRED": "Service expired"}
++OPEN = alerts.OPEN_SQL
++DISPATCH_STATUSES = ["ASSIGNED", "ACCEPTED", "DECLINED", "IN_PROGRESS", "COMPLETED", "CANCELLED"]
++
++
++def _f(v):
++    return None if v is None else times.format_api(times.as_utc(v))
++
++
++def _i(v) -> int:
++    return int(v or 0)
++
++
++def _today():
++    start = times.utc_day_start(times.today_utc())
++    return start, start + dt.timedelta(days=1)
++
++
++def _to_date(v) -> dt.date:
++    return v if isinstance(v, dt.date) and not isinstance(v, dt.datetime) else dt.date.fromisoformat(str(v)[:10])
++
++
++# ---- pieces ---------------------------------------------------------------------------------------------------------
++def status_counts(conn, tenant_id: int) -> dict[str, int]:
++    rows = db.rows(conn, f"SELECT x.status, COUNT(*) AS n FROM (SELECT {STATUS} AS status FROM dbo.devices d "
++                         "LEFT JOIN dbo.device_latest_state ls ON ls.device_id = d.id WHERE (:t = 0 OR d.tenant_id = :t) "
++                         "AND d.deleted_at IS NULL) x GROUP BY x.status", t=tenant_id, now=times.to_db(times.now()))
++    return {r["status"]: _i(r["n"]) for r in rows}
++
++
++def vehicles(conn, tenant_id: int) -> dict:
++    c = status_counts(conn, tenant_id)
++    driving, idling, parked = c.get("DRIVING", 0), c.get("IDLING", 0), c.get("PARKED", 0)
++    return {"total": sum(c.values()), "online": driving + idling + parked, "offline": c.get("OFFLINE", 0),
++            "neverOnline": c.get("NEVER_ONLINE", 0), "expired": c.get("EXPIRED", 0), "driving": driving, "idling": idling,
++            "parked": parked}
++
++
++def status_distribution(conn, tenant_id: int) -> list[dict]:
++    c = status_counts(conn, tenant_id)
++    total = sum(c.values())
++    return [{"status": s, "label": LABELS[s], "count": c.get(s, 0),
++             "percent": 0 if total == 0 else round(c.get(s, 0) * 1000.0 / total) / 10.0} for s in STATUSES]
++
++
++def active_trips(conn, tenant_id: int) -> dict:
++    start, end = _today()
++    p = {"t": tenant_id, "f": times.to_db(start), "e": times.to_db(end)}
++    t = db.one(conn, "SELECT (SELECT COUNT(*) FROM dbo.trips WHERE (:t = 0 OR tenant_id = :t) AND end_time IS NULL) AS open_trips, "
++                     "(SELECT COUNT(*) FROM dbo.trips WHERE (:t = 0 OR tenant_id = :t) AND start_time >= :f) AS trips_today, "
++                     "(SELECT COALESCE(SUM(distance_km), 0) FROM dbo.trips WHERE (:t = 0 OR tenant_id = :t) "
++                     "AND start_time >= :f) AS distance_today, (SELECT COUNT(*) FROM dbo.dispatches "
++                     "WHERE (:t = 0 OR tenant_id = :t) AND status = 'IN_PROGRESS') AS in_progress", **p)
++    by_status = {s: 0 for s in DISPATCH_STATUSES}
++    for r in db.rows(conn, "SELECT status, COUNT(*) AS n FROM dbo.dispatches WHERE (:t = 0 OR tenant_id = :t) "
++                           "AND scheduled_start < :e AND scheduled_end > :f GROUP BY status", **p):
++        by_status[r["status"]] = _i(r["n"])
++    return {"tripsInProgress": _i(t["open_trips"]), "dispatchesInProgress": _i(t["in_progress"]),
++            "dispatchesToday": sum(by_status.values()), "dispatchesTodayByStatus": by_status,
++            "tripsToday": _i(t["trips_today"]), "distanceTodayKm": Decimal(str(t["distance_today"] or 0))}
++
++
++def safety_summary(conn, tenant_id: int, frm, to) -> dict:
++    if frm is None and to is None:
++        start, end = _today()
++    else:
++        r = ranges.of(frm, to, dt.timedelta(days=1), dt.timedelta(days=92))
++        start, end = r.start, r.end
++    p = {"t": tenant_id, "f": times.to_db(start), "to": times.to_db(end)}
++    base = (alerts.from_sql(conn.dialect.name) + " WHERE (:t = 0 OR a.tenant_id = :t) AND a.alarm_time >= :f "
++            "AND a.alarm_time < :to" + safety.SAFETY_ONLY)
++    t = db.one(conn, f"SELECT COUNT(*) AS total, SUM(CASE WHEN a.handling_status IN {OPEN} THEN 1 ELSE 0 END) AS open_count, "
++                     "SUM(CASE WHEN a.severity = 1 THEN 1 ELSE 0 END) AS severe, "
++                     "SUM(CASE WHEN t.category = 3 THEN 0 ELSE 1 END) AS ai, "
++                     "SUM(CASE WHEN t.category = 3 THEN 1 ELSE 0 END) AS routine" + base, **p)
++    by_sev = {"1": 0, "2": 0, "3": 0, "4": 0}
++    for r in db.rows(conn, "SELECT a.severity, COUNT(*) AS n" + base + " GROUP BY a.severity", **p):
++        by_sev[str(r["severity"])] = _i(r["n"])
++    latest, _ = alerts.search_alerts(conn, tenant_id, alerts.Filter(frm=start, to=end, status=list(alerts.OPEN)), 1, 5,
++                                     safety_only=True, default_range=dt.timedelta(days=1), max_range=dt.timedelta(days=92))
++    return {"from": _f(start), "to": _f(end), "total": _i(t["total"]), "open": _i(t["open_count"]),
++            "severe": _i(t["severe"]), "ai": _i(t["ai"]), "routine": _i(t["routine"]), "bySeverity": by_sev,
++            "latestOpen": latest}
++
++
++def device_health(conn, tenant_id: int) -> dict:
++    now = times.now()
++    h = db.one(conn, "SELECT SUM(CASE WHEN ls.received_at IS NOT NULL AND ls.received_at < :stale THEN 1 ELSE 0 END) AS stale, "
++                     "SUM(CASE WHEN ls.battery_pct IS NOT NULL AND ls.battery_pct < 20 THEN 1 ELSE 0 END) AS low_battery, "
++                     "SUM(CASE WHEN ls.video_capable = 1 OR d.camera_count > 0 THEN 1 ELSE 0 END) AS video, "
++                     "SUM(CASE WHEN d.expires_at >= :now AND d.expires_at < :soon THEN 1 ELSE 0 END) AS service_soon, "
++                     "SUM(CASE WHEN d.insurance_due_at < :soon THEN 1 ELSE 0 END) AS insurance_soon, "
++                     "SUM(CASE WHEN d.maintenance_due_at < :soon THEN 1 ELSE 0 END) AS maintenance_soon "
++                     "FROM dbo.devices d LEFT JOIN dbo.device_latest_state ls ON ls.device_id = d.id "
++                     "WHERE (:t = 0 OR d.tenant_id = :t) AND d.deleted_at IS NULL", t=tenant_id, now=times.to_db(now),
++               stale=times.to_db(now - dt.timedelta(hours=24)), soon=times.to_db(now + dt.timedelta(days=30)))
++    v = vehicles(conn, tenant_id)
++    return {"online": v["online"], "offline": v["offline"], "neverOnline": v["neverOnline"], "expired": v["expired"],
++            "staleOver24h": _i(h["stale"]), "lowBattery": _i(h["low_battery"]), "videoCapable": _i(h["video"]),
++            "serviceExpiring30Days": _i(h["service_soon"]), "insuranceDue30Days": _i(h["insurance_soon"]),
++            "maintenanceDue30Days": _i(h["maintenance_soon"])}
++
++
++def operations(conn, me: AuthPrincipal) -> dict:
++    today = times.today_utc()
++    o = db.one(conn, "SELECT (SELECT COUNT(*) FROM dbo.driver_leave_requests WHERE (:t = 0 OR tenant_id = :t) "
++                     "AND status = 'PENDING') AS leave, (SELECT COUNT(*) FROM dbo.dispatch_swap_requests "
++                     "WHERE (:t = 0 OR tenant_id = :t) AND status = 'PENDING') AS swaps, "
++                     "(SELECT COUNT(DISTINCT driver_id) FROM dbo.driver_leave_requests WHERE (:t = 0 OR tenant_id = :t) "
++                     "AND status = 'APPROVED' AND start_date <= :day AND end_date >= :day) AS on_leave, "
++                     "(SELECT COUNT(*) FROM dbo.drivers WHERE (:t = 0 OR tenant_id = :t) AND deleted_at IS NULL "
++                     "AND status = 'ACTIVE') AS drivers, (SELECT COUNT(*) FROM dbo.drivers WHERE (:t = 0 OR tenant_id = :t) "
++                     "AND deleted_at IS NULL AND licence_expires_on IS NOT NULL AND licence_expires_on <= :soon) AS licences",
++               t=me.tenant_id, day=today, soon=today + dt.timedelta(days=30))
++    unread = db.scalar(conn, "SELECT COUNT(*) FROM dbo.notifications WHERE (:t = 0 OR tenant_id = :t) AND user_id = :u "
++                             "AND read_at IS NULL", t=me.tenant_id, u=me.user_id)
++    return {"pendingLeaveRequests": _i(o["leave"]), "pendingSwapRequests": _i(o["swaps"]),
++            "driversOnLeaveToday": _i(o["on_leave"]), "activeDrivers": _i(o["drivers"]),
++            "licencesExpiring30Days": _i(o["licences"]), "unreadNotifications": _i(unread)}
++
++
++def overview(conn, me: AuthPrincipal) -> dict:
++    return {"generatedAt": _f(times.now()), "vehicles": vehicles(conn, me.tenant_id), "trips": active_trips(conn, me.tenant_id),
++            "safety": safety_summary(conn, me.tenant_id, None, None), "health": device_health(conn, me.tenant_id),
++            "operations": operations(conn, me)}
++
++
++def trends(conn, tenant_id: int, frm, to) -> list[dict]:
++    rng = ranges.of(frm, to, dt.timedelta(days=14), dt.timedelta(days=92))
++    p = {"t": tenant_id, "f": times.to_db(rng.start), "to": times.to_db(rng.end)}
++    day = lambda col: safety._d(conn, f"CAST({col} AS date)", f"date({col})")
++    a = {_to_date(r["day"]): r for r in db.rows(
++        conn, f"SELECT {day('alarm_time')} AS day, COUNT(*) AS n, SUM(CASE WHEN severity = 1 THEN 1 ELSE 0 END) AS severe "
++              f"FROM dbo.alarms WHERE (:t = 0 OR tenant_id = :t) AND alarm_time >= :f AND alarm_time < :to "
++              f"GROUP BY {day('alarm_time')}", **p)}
++    t = {_to_date(r["day"]): r for r in db.rows(
++        conn, f"SELECT {day('start_time')} AS day, COUNT(*) AS n, COALESCE(SUM(distance_km), 0) AS km FROM dbo.trips "
++              f"WHERE (:t = 0 OR tenant_id = :t) AND start_time >= :f AND start_time < :to GROUP BY {day('start_time')}", **p)}
++    out, d = [], rng.start.date()
++    last = (rng.end - dt.timedelta(milliseconds=1)).date()
++    while d <= last:
++        ar, tr = a.get(d), t.get(d)
++        out.append({"day": d, "alarms": _i(ar and ar["n"]), "severeAlarms": _i(ar and ar["severe"]),
++                    "trips": _i(tr and tr["n"]), "distanceKm": Decimal(str(tr["km"])) if tr and tr["km"] is not None else Decimal(0)})
++        d += dt.timedelta(days=1)
++    return out
++
++
++VEHICLE_COLS = ["id", "name", "terminal_no", "vendor_vehicle_id", "group_id", "group_name", "sim_number", "plate_color",
++                "camera_count", "frame_no", "remark", "activated_at", "expires_at", "insurance_due_at", "maintenance_due_at",
++                "terminal_model", "firmware_version"]
++STATE_COLS = ["device_time", "received_at", "lat", "lon", "speed_kmh", "direction_deg", "mileage_km", "status_code", "acc_on",
++              "battery_pct", "gsm_signal", "network_type", "active_alarm", "video_capable"]
++DATE_COLS = {"activated_at", "expires_at", "insurance_due_at", "maintenance_due_at", "device_time", "received_at"}
++
++
++def _camel(c: str) -> str:
++    head, *rest = c.split("_")
++    return head + "".join(x.capitalize() for x in rest)
++
++
++def _pick(row: dict, cols: list[str]) -> dict:
++    return {_camel(c): (_f(row[c]) if c in DATE_COLS else row[c]) for c in cols}
++
++
++def vehicle_summary(conn, tenant_id: int, device_id: int) -> dict:
++    now = times.now()
++    row = db.one(conn, "SELECT d.id, d.name, d.terminal_no, d.vendor_vehicle_id, d.group_id, g.name AS group_name, d.sim_number, "
++                       "d.plate_color, d.camera_count, d.frame_no, d.remark, d.activated_at, d.expires_at, d.insurance_due_at, "
++                       "d.maintenance_due_at, d.driver_name, d.driver_phone, d.terminal_model, d.firmware_version, "
++                       "ls.device_time, ls.received_at, ls.lat, ls.lon, ls.speed_kmh, ls.direction_deg, ls.mileage_km, "
++                       f"ls.status_code, ls.acc_on, ls.battery_pct, ls.gsm_signal, ls.network_type, ls.active_alarm, "
++                       f"ls.video_capable, {STATUS} AS status FROM dbo.devices d "
++                       "LEFT JOIN dbo.device_groups g ON g.id = d.group_id "
++                       "LEFT JOIN dbo.device_latest_state ls ON ls.device_id = d.id "
++                       "WHERE (:t = 0 OR d.tenant_id = :t) AND d.id = :id AND d.deleted_at IS NULL",
++                 t=tenant_id, id=device_id, now=times.to_db(now))
++    if not row:
++        raise ApiException.not_found("Device")
++    start, _ = _today()
++    t = db.one(conn, "SELECT (SELECT COUNT(*) FROM dbo.trips WHERE (:t = 0 OR tenant_id = :t) AND device_id = :id "
++                     "AND start_time >= :f) AS trips, (SELECT COALESCE(SUM(distance_km), 0) FROM dbo.trips "
++                     "WHERE (:t = 0 OR tenant_id = :t) AND device_id = :id AND start_time >= :f) AS distance_km, "
++                     "(SELECT COUNT(*) FROM dbo.alarms WHERE (:t = 0 OR tenant_id = :t) AND device_id = :id "
++                     "AND alarm_time >= :f) AS alarms, (SELECT COUNT(*) FROM dbo.alarms WHERE (:t = 0 OR tenant_id = :t) "
++                     f"AND device_id = :id AND handling_status IN {OPEN}) AS open_alarms",
++               t=tenant_id, id=device_id, f=times.to_db(start))
++    recent, _ = alerts.search_alerts(conn, tenant_id, alerts.Filter(frm=now - dt.timedelta(days=30),
++                                                                      to=now + dt.timedelta(milliseconds=1),
++                                                                      deviceIds=[device_id]), 1, 5)
++    disp, _ = dispatch.search(conn, tenant_id, now - dt.timedelta(hours=12), now + dt.timedelta(hours=24),
++                              ["IN_PROGRESS", "ACCEPTED", "ASSIGNED"], None, device_id, 1, 1)
++    cur = drivers.current_of_device(conn, tenant_id, device_id, now)
++    status = row["status"]
++    return {"vehicle": _pick(row, VEHICLE_COLS), "status": status, "statusLabel": LABELS[status],
++            "state": _pick(row, STATE_COLS), "currentDriver": drivers.assignment_dto(cur) if cur else None,
++            "vendorDriverName": row["driver_name"],
++            "today": {"trips": _i(t["trips"]), "distanceKm": Decimal(str(t["distance_km"] or 0)), "alarms": _i(t["alarms"])},
++            "openAlerts": _i(t["open_alarms"]), "recentAlerts": recent,
++            "currentDispatch": dispatch.dto(disp[0]) if disp else None}
++
++
++# ---- fleet health ---------------------------------------------------------------------------------------------------
++MAX_PER_ISSUE = 100
++
++
++def fleet_health(conn, tenant_id: int, offline_hours: int, low_battery_pct: int, expiring_days: int) -> dict:
++    now = times.now()
++    rows = db.rows(conn, "SELECT d.id, d.name, d.terminal_no, d.expires_at, s.received_at, s.battery_pct, s.status_code "
++                         "FROM dbo.devices d LEFT JOIN dbo.device_latest_state s ON s.device_id = d.id "
++                         "WHERE (:t = 0 OR d.tenant_id = :t) AND d.deleted_at IS NULL", t=tenant_id)
++    counts = {k: 0 for k in ("OFFLINE_LONG", "NEVER_ONLINE", "LOW_BATTERY", "EXPIRED", "EXPIRING")}
++    issues, healthy = [], 0
++    stale, expiring = now - dt.timedelta(hours=offline_hours), now + dt.timedelta(days=expiring_days)
++
++    def add(r, issue, detail, since):
++        counts[issue] += 1
++        if counts[issue] <= MAX_PER_ISSUE:
++            issues.append({"deviceId": r["id"], "deviceName": r["name"], "terminalNo": r["terminal_no"], "issue": issue,
++                           "detail": detail, "since": _f(since)})
++    for r in rows:
++        before = sum(counts.values())
++        received = times.as_utc(r["received_at"]) if r["received_at"] is not None else None
++        expires = times.as_utc(r["expires_at"]) if r["expires_at"] is not None else None
++        battery = r["battery_pct"]
++        if received is None or r["status_code"] == 3:
++            add(r, "NEVER_ONLINE", "No position received yet", None)
++        elif received < stale:
++            add(r, "OFFLINE_LONG", f"No data for {int((now - received).total_seconds() // 3600)} h", received)
++        if battery is not None and battery < low_battery_pct:
++            add(r, "LOW_BATTERY", f"Battery {battery}%", received)
++        if expires is not None and expires < now:
++            add(r, "EXPIRED", "Service expired", expires)
++        elif expires is not None and expires < expiring:
++            add(r, "EXPIRING", f"Service expires in {(expires - now).days} days", expires)
++        if sum(counts.values()) == before:
++            healthy += 1
++    return {"generatedAt": _f(now), "offlineHours": offline_hours, "lowBatteryPct": low_battery_pct,
++            "expiringDays": expiring_days, "deviceCount": len(rows), "healthyCount": healthy, "counts": counts,
++            "issues": issues}
++
++
++# ---- endpoints ------------------------------------------------------------------------------------------------------
++READ = "device.read"
++
++
++@router.get("/dashboard/fleet-health")
++def fleet_health_ep(offlineHours: int = Query(24, ge=1, le=720), lowBatteryPct: int = Query(20, ge=1, le=100),
++                    expiringDays: int = Query(30, ge=1, le=366), me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(fleet_health(c, me.tenant_id, offlineHours, lowBatteryPct, expiringDays))
++
++
++@router.get("/dashboard/overview")
++def overview_ep(me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(overview(c, me))
++
++
++@router.get("/dashboard/vehicles")
++def vehicles_ep(me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(vehicles(c, me.tenant_id))
++
++
++@router.get("/dashboard/fleet-status")
++def fleet_status_ep(me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.listing(status_distribution(c, me.tenant_id))
++
++
++@router.get("/dashboard/active-trips")
++def active_trips_ep(me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(active_trips(c, me.tenant_id))
++
++
++@router.get("/dashboard/safety-events")
++def safety_ep(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++              me: AuthPrincipal = Depends(require("alarm.read"))):
++    if not me.has(READ):
++        raise ApiException(ErrorCode.FORBIDDEN)
++    with db.read_only() as c:
++        return envelope.ok(safety_summary(c, me.tenant_id, frm, to))
++
++
++@router.get("/dashboard/device-health")
++def device_health_ep(me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(device_health(c, me.tenant_id))
++
++
++@router.get("/dashboard/trends")
++def trends_ep(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++              me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.listing(trends(c, me.tenant_id, frm, to))
++
++
++@router.get("/devices/{did}/summary")
++def vehicle_ep(did: int, me: AuthPrincipal = Depends(require(READ))):
++    with db.read_only() as c:
++        return envelope.ok(vehicle_summary(c, me.tenant_id, did))
+diff --git a/app/modules/mobile.py b/app/modules/mobile.py
+new file mode 100644
+index 0000000..456264c
+--- /dev/null
++++ b/app/modules/mobile.py
+@@ -0,0 +1,189 @@
++"""Mobile app API (/api/v1/mobile/*): alert summaries / lists and trip stages for the fleet-manager app."""
++from __future__ import annotations
++
++import datetime as dt
++
++from fastapi import APIRouter, Depends, Query
++
++from .. import db
++from ..common import envelope, ranges, times
++from ..common.errors import ApiException, ErrorCode
++from ..security.deps import current_user
++from ..security.principal import AuthPrincipal
++from . import alerts, dispatch
++
++router = APIRouter(prefix="/api/v1/mobile", tags=["mobile"])
++MAX_PREVIEW = 20
++SEVERITIES = [("HIGH", 1, "Severe"), ("MEDIUM", 2, "Moderate"), ("LOW", 3, "General"), ("NORMAL", 4, "Notice")]
++CATEGORIES = {"ALL": None, "AI_EVENTS": "AI", "ALARMS": "ROUTINE"}
++STAGES = ("CURRENT", "UPCOMING", "COMPLETED")
++
++
++def needs(*codes):
++    def dep(me: AuthPrincipal = Depends(current_user)) -> AuthPrincipal:
++        if not all(me.has(c) for c in codes):
++            raise ApiException(ErrorCode.FORBIDDEN)
++        return me
++    return dep
++
++
++def _sev_of(level) -> tuple[str, int, str]:
++    return next((s for s in SEVERITIES if s[1] == level), SEVERITIES[3]) if level is not None and level <= 3 else SEVERITIES[3]
++
++
++def _parse_severity(value: str | None):
++    if value is None or not value.strip():
++        return None
++    for s in SEVERITIES:
++        if s[0] == value.strip().upper():
++            return s
++    raise ApiException(ErrorCode.INVALID_VALUE, "severity must be HIGH, MEDIUM, LOW or NORMAL")
++
++
++def _parse_category(value: str | None) -> str | None:
++    key = (value or "ALL").strip().upper() or "ALL"
++    if key not in CATEGORIES:
++        raise ApiException(ErrorCode.INVALID_VALUE, "category must be ALL, AI_EVENTS or ALARMS")
++    return CATEGORIES[key]
++
++
++def _filter(f: dict, severity=None, kind=None) -> alerts.Filter:
++    sev = None
++    if severity is not None:
++        sev = [4, 5, 6, 7, 8, 9] if severity[1] == 4 else [severity[1]]
++    return alerts.Filter(frm=f["from"], to=f["to"], openOnly=f["openOnly"], deviceIds=[f["deviceId"]] if f["deviceId"] else None,
++                         driverId=f["driverId"], severity=sev, kind=kind)
++
++
++def alert_dto(a: dict) -> dict:
++    name, level, label = _sev_of(a["severity"])
++    return {"id": a["id"], "alarmTime": a["alarmTime"], "severity": name, "severityLevel": a["severity"],
++            "severityLabel": label, "category": "ALARM" if a["kind"] == "ROUTINE" else "AI_EVENT",
++            "alarmTypeId": a["alarmTypeId"], "alarmName": a["alarmName"], "deviceId": a["deviceId"],
++            "deviceName": a["deviceName"], "terminalNo": a["terminalNo"], "driverId": a["driverId"],
++            "driverName": a["driverName"], "speedKmh": a["speedKmh"], "lat": a["lat"], "lon": a["lon"],
++            "address": a["address"], "durationSeconds": a["durationSeconds"], "mediaStatus": a["mediaStatus"],
++            "handlingStatus": a["handlingStatus"]}
++
++
++def severity_summary(conn, tenant_id: int, f: dict, category: str | None, preview: int) -> dict:
++    rng = ranges.of(f["from"], f["to"], alerts.DEFAULT_RANGE, alerts.MAX_RANGE)
++    kind = _parse_category(category)
++    base = {**f, "from": rng.start, "to": rng.end}
++    where, p = alerts.where_clause(tenant_id, _filter(base))
++    counts = db.rows(conn, "SELECT a.severity, CASE WHEN t.category = 3 THEN 'ROUTINE' ELSE 'AI' END AS kind, COUNT(*) AS total, "
++                           f"SUM(CASE WHEN a.handling_status IN {alerts.OPEN_SQL} THEN 1 ELSE 0 END) AS open_count"
++                           + alerts.from_sql(conn.dialect.name) + where + " GROUP BY a.severity, "
++                           "CASE WHEN t.category = 3 THEN 'ROUTINE' ELSE 'AI' END", **alerts._sql_params(p))
++    buckets, tot = [], dict(all=0, ai=0, routine=0, open=0)
++    for s in SEVERITIES:
++        c = {"AI": [0, 0], "ROUTINE": [0, 0]}
++        for k in counts:
++            if _sev_of(k["severity"])[0] == s[0]:
++                c[k["kind"]][0] += int(k["total"] or 0)
++                c[k["kind"]][1] += int(k["open_count"] or 0)
++        latest = []
++        if preview > 0:
++            rows, _ = alerts.search_alerts(conn, tenant_id, _filter(base, s, kind), 1, preview)
++            latest = [alert_dto(r) for r in rows]
++        a, r = c["AI"], c["ROUTINE"]
++        buckets.append({"severity": s[0], "severityLevel": s[1], "severityLabel": s[2], "alerts": a[0] + r[0], "aiEvents": a[0],
++                        "alarms": r[0], "open": a[1] + r[1], "openAiEvents": a[1], "openAlarms": r[1], "latest": latest})
++        tot["all"] += a[0] + r[0]; tot["ai"] += a[0]; tot["routine"] += r[0]; tot["open"] += a[1] + r[1]
++    return {"from": alerts._f(rng.start), "to": alerts._f(rng.end), "openOnly": f["openOnly"], "totalAlerts": tot["all"],
++            "totalAiEvents": tot["ai"], "totalAlarms": tot["routine"], "totalOpen": tot["open"], "severities": buckets}
++
++
++def trip_stage(conn, tenant_id, stage, now, completed, upcoming_to, driver_id, device_id, page_number, page_size):
++    frm, to = (completed.start, completed.end) if stage == "COMPLETED" else (now, upcoming_to)
++    rows, total = dispatch.search_stage(conn, tenant_id, stage, now, frm, to, driver_id, device_id, page_number,
++                                        min(page_size, 100))
++    return [dispatch.dto(r) for r in rows], total
++
++
++def trip_summary(conn, tenant_id, frm, to, upcoming_days, driver_id, device_id, preview) -> dict:
++    now = times.now()
++    completed = ranges.of(frm, to, alerts.DEFAULT_RANGE, alerts.MAX_RANGE)
++    upcoming_to = now + dt.timedelta(days=upcoming_days)
++    stages = []
++    for st in STAGES:
++        items, total = trip_stage(conn, tenant_id, st, now, completed, upcoming_to, driver_id, device_id, 1, max(1, preview))
++        stages.append({"stage": st, "count": total, "latest": items if preview > 0 else []})
++    return {"now": alerts._f(now), "completedFrom": alerts._f(completed.start), "completedTo": alerts._f(completed.end),
++            "upcomingTo": alerts._f(upcoming_to), "stages": stages}
++
++
++def _f(frm, to, open_only, device_id, driver_id) -> dict:
++    return {"from": frm, "to": to, "openOnly": open_only, "deviceId": device_id, "driverId": driver_id}
++
++
++def _list(me, f, severity, category, page_number, page_size):
++    s = _parse_severity(severity)
++    kind = _parse_category(category)
++    with db.read_only() as c:
++        rows, total = alerts.search_alerts(c, me.tenant_id, _filter(f, s, kind), page_number, page_size)
++    return envelope.page([alert_dto(r) for r in rows], total)
++
++
++ALERTS, TRIPS = needs("alarm.read"), needs("dispatch.read")
++
++
++@router.get("/home")
++def home(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None, openOnly: bool = False,
++         deviceId: int | None = None, driverId: int | None = None, upcomingDays: int = Query(7, ge=1, le=92),
++         preview: int = Query(3, ge=0, le=MAX_PREVIEW), me: AuthPrincipal = Depends(needs("alarm.read", "dispatch.read"))):
++    with db.read_only() as c:
++        return envelope.ok({"alerts": severity_summary(c, me.tenant_id, _f(frm, to, openOnly, deviceId, driverId), None, preview),
++                            "trips": trip_summary(c, me.tenant_id, frm, to, upcomingDays, driverId, deviceId, preview)})
++
++
++@router.get("/alerts/severity-summary")
++def severity_summary_ep(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                        openOnly: bool = False, deviceId: int | None = None, driverId: int | None = None,
++                        category: str | None = None, preview: int = Query(3, ge=0, le=MAX_PREVIEW),
++                        me: AuthPrincipal = Depends(ALERTS)):
++    with db.read_only() as c:
++        return envelope.ok(severity_summary(c, me.tenant_id, _f(frm, to, openOnly, deviceId, driverId), category, preview))
++
++
++@router.get("/alerts")
++def alerts_ep(severity: str | None = None, category: str | None = None, frm: dt.datetime | None = Query(None, alias="from"),
++              to: dt.datetime | None = None, openOnly: bool = False, deviceId: int | None = None, driverId: int | None = None,
++              pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100), me: AuthPrincipal = Depends(ALERTS)):
++    return _list(me, _f(frm, to, openOnly, deviceId, driverId), severity, category, pageNumber, pageSize)
++
++
++@router.get("/ai-events")
++def ai_events(severity: str | None = None, frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++              openOnly: bool = False, deviceId: int | None = None, driverId: int | None = None,
++              pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100), me: AuthPrincipal = Depends(ALERTS)):
++    return _list(me, _f(frm, to, openOnly, deviceId, driverId), severity, "AI_EVENTS", pageNumber, pageSize)
++
++
++@router.get("/alarms")
++def alarms_ep(severity: str | None = None, frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++              openOnly: bool = False, deviceId: int | None = None, driverId: int | None = None,
++              pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100), me: AuthPrincipal = Depends(ALERTS)):
++    return _list(me, _f(frm, to, openOnly, deviceId, driverId), severity, "ALARMS", pageNumber, pageSize)
++
++
++@router.get("/trips/summary")
++def trips_summary_ep(frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++                     upcomingDays: int = Query(7, ge=1, le=92), driverId: int | None = None, deviceId: int | None = None,
++                     preview: int = Query(3, ge=0, le=MAX_PREVIEW), me: AuthPrincipal = Depends(TRIPS)):
++    with db.read_only() as c:
++        return envelope.ok(trip_summary(c, me.tenant_id, frm, to, upcomingDays, driverId, deviceId, preview))
++
++
++@router.get("/trips")
++def trips_ep(stage: str, frm: dt.datetime | None = Query(None, alias="from"), to: dt.datetime | None = None,
++             upcomingDays: int = Query(7, ge=1, le=92), driverId: int | None = None, deviceId: int | None = None,
++             pageNumber: int = Query(1, ge=1), pageSize: int = Query(20, ge=1, le=100), me: AuthPrincipal = Depends(TRIPS)):
++    st = (stage or "").strip().upper()
++    if st not in STAGES:
++        raise ApiException(ErrorCode.INVALID_VALUE, "stage must be CURRENT, UPCOMING or COMPLETED")
++    now = times.now()
++    with db.read_only() as c:
++        items, total = trip_stage(c, me.tenant_id, st, now, ranges.of(frm, to, alerts.DEFAULT_RANGE, alerts.MAX_RANGE),
++                                  now + dt.timedelta(days=upcomingDays), driverId, deviceId, pageNumber, pageSize)
++    return envelope.page(items, total)
+diff --git a/app/modules/search.py b/app/modules/search.py
+new file mode 100644
+index 0000000..926ed69
+--- /dev/null
++++ b/app/modules/search.py
+@@ -0,0 +1,74 @@
++"""Global search (/api/v1/search?q=): vehicles, drivers, recent alerts, geofences, users."""
++from __future__ import annotations
++
++import datetime as dt
++
++from fastapi import APIRouter, Depends, Query
++
++from .. import db
++from ..common import envelope, times
++from ..common.errors import ApiException, ErrorCode
++from ..security.deps import require
++from ..security.principal import AuthPrincipal
++
++router = APIRouter(prefix="/api/v1/search", tags=["search"])
++ESC = " ESCAPE '\\'"
++
++
++def escape(term: str) -> str:
++    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("[", "\\[")
++
++
++def _join(*parts) -> str:
++    return " | ".join(p for p in parts if p is not None and str(p).strip())
++
++
++def _top(conn, limit: int, order: str) -> str:
++    return " " + db.page_clause(conn.dialect.name, order, 0, limit)
++
++
++def search(conn, me: AuthPrincipal, q: str, limit: int) -> dict:
++    term = (q or "").strip()
++    if len(term) < 2:
++        raise ApiException(ErrorCode.INVALID_VALUE, "q must have at least 2 characters")
++    p = {"t": me.tenant_id, "kw": f"%{escape(term.lower())}%", "since": times.to_db(times.now() - dt.timedelta(days=30))}
++    like = lambda *cols: " OR ".join(f"{c} LIKE :kw{ESC}" for c in cols)
++    out: dict[str, list] = {}
++    rows = db.rows(conn, "SELECT id, name, terminal_no, sim_number, driver_name FROM dbo.devices WHERE (:t = 0 OR tenant_id = :t) "
++                         "AND deleted_at IS NULL AND (" + like("LOWER(name)", "terminal_no", "sim_number", "LOWER(driver_name)",
++                                                               "LOWER(frame_no)") + ")" + _top(conn, limit, "name, id"), **p)
++    out["vehicles"] = [{"type": "VEHICLE", "id": r["id"], "title": r["name"],
++                        "subtitle": _join(f"Device {r['terminal_no']}", r["driver_name"]), "time": None} for r in rows]
++    if me.has("driver.read"):
++        rows = db.rows(conn, "SELECT id, name, phone, licence_no, status FROM dbo.drivers WHERE (:t = 0 OR tenant_id = :t) "
++                             "AND deleted_at IS NULL AND (" + like("LOWER(name)", "phone", "LOWER(licence_no)", "LOWER(ic_card_no)",
++                                                                   "LOWER(email)") + ")" + _top(conn, limit, "name, id"), **p)
++        out["drivers"] = [{"type": "DRIVER", "id": r["id"], "title": r["name"], "subtitle": _join(r["phone"], r["status"]),
++                           "time": None} for r in rows]
++    if me.has("alarm.read"):
++        rows = db.rows(conn, "SELECT a.id, t.label, d.name AS device_name, a.alarm_time, a.handling_status FROM dbo.alarms a "
++                             "JOIN dbo.devices d ON d.id = a.device_id JOIN dbo.alarm_types t ON t.id = a.alarm_type_id "
++                             "WHERE (:t = 0 OR a.tenant_id = :t) AND a.alarm_time >= :since AND ("
++                       + like("LOWER(t.label)", "LOWER(d.name)", "d.terminal_no", "a.vendor_alarm_id")
++                       + ")" + _top(conn, limit, "a.alarm_time DESC"), **p)
++        out["alerts"] = [{"type": "ALERT", "id": r["id"], "title": r["label"],
++                          "subtitle": _join(r["device_name"], r["handling_status"]),
++                          "time": times.format_api(times.as_utc(r["alarm_time"]))} for r in rows]
++    rows = db.rows(conn, "SELECT id, name, shape_type FROM dbo.geofences WHERE (:t = 0 OR tenant_id = :t) AND deleted_at IS NULL "
++                         f"AND LOWER(name) LIKE :kw{ESC}" + _top(conn, limit, "name, id"), **p)
++    out["geofences"] = [{"type": "GEOFENCE", "id": r["id"], "title": r["name"], "subtitle": r["shape_type"], "time": None}
++                        for r in rows]
++    if me.has("user.read"):
++        rows = db.rows(conn, "SELECT id, display_name, email, phone, status FROM dbo.users WHERE (:t = 0 OR tenant_id = :t) "
++                             "AND deleted_at IS NULL AND (" + like("LOWER(display_name)", "LOWER(email)", "phone") + ")"
++                       + _top(conn, limit, "display_name, id"), **p)
++        out["users"] = [{"type": "USER", "id": r["id"], "title": r["display_name"],
++                         "subtitle": _join(r["email"], r["status"]), "time": None} for r in rows]
++    return out
++
++
++@router.get("")
++def search_ep(q: str, limit: int = Query(5, ge=1, le=20), me: AuthPrincipal = Depends(require("device.read"))):
++    with db.read_only() as c:
++        result = search(c, me, q, limit)
++    return envelope.ok(result, total=sum(len(v) for v in result.values()))
+diff --git a/tests/test_dashboard.py b/tests/test_dashboard.py
+new file mode 100644
+index 0000000..06e2b08
+--- /dev/null
++++ b/tests/test_dashboard.py
+@@ -0,0 +1,106 @@
++import datetime as dt
++
++from fastapi.testclient import TestClient
++from sqlalchemy import text
++
++from app import db
++from app.main import create_app
++from tests.test_dispatch import PERMS, body, iso, setup
++from tests.test_safety import seed
++from tests.test_monitor import headers
++
++B = "/safe-fare/api/v1"
++
++
++def _utc():
++    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0, tzinfo=None)
++
++
++def prepare(with_devices):
++    seed(with_devices)
++    now = _utc()
++    with db.transaction() as c:
++        for p in ("device.read", "driver.read", "user.read"):
++            c.execute(text("INSERT OR IGNORE INTO dbo.permissions VALUES (:p,'','TENANT')"), {"p": p})
++        c.execute(text("INSERT INTO dbo.device_latest_state (device_id, tenant_id, received_at, status_code, battery_pct) "
++                       "VALUES (1, 1, :t, 1, 15)"), {"t": now})
++        c.execute(text("UPDATE dbo.drivers SET licence_expires_on = :d WHERE id = 1"), {"d": now.date() + dt.timedelta(days=5)})
++        c.execute(text("INSERT INTO dbo.geofences (tenant_id, name, shape_type) VALUES (1, 'Depot Alpha', 'CIRCLE')"))
++    cl = TestClient(create_app(start_pollers=False))
++    h = headers(cl)
++    r = cl.post(f"{B}/dispatches", json=body(now + dt.timedelta(hours=3), title="Morning Run"), headers=h)
++    assert r.status_code == 201, r.text
++    return cl, h
++
++
++def test_dashboard(with_devices):
++    cl, h = prepare(with_devices)
++    v = cl.get(f"{B}/dashboard/vehicles", headers=h).json()["data"]
++    assert v["total"] == 2 and v["driving"] == 1 and v["neverOnline"] == 1 and v["online"] == 1
++    fs = cl.get(f"{B}/dashboard/fleet-status", headers=h).json()["data"]
++    assert next(s for s in fs if s["status"] == "DRIVING")["percent"] == 50.0
++    t = cl.get(f"{B}/dashboard/active-trips", headers=h).json()["data"]
++    assert t["dispatchesTodayByStatus"]["ASSIGNED"] >= 0 and set(t["dispatchesTodayByStatus"]) >= {"ASSIGNED", "COMPLETED"}
++    s = cl.get(f"{B}/dashboard/safety-events?from={iso(_utc() - dt.timedelta(hours=6))}&to={iso(_utc() + dt.timedelta(hours=1))}",
++               headers=h).json()["data"]
++    assert s["total"] == 3 and s["open"] == 1 and s["bySeverity"]["1"] == 2 and len(s["latestOpen"]) == 1
++    dh = cl.get(f"{B}/dashboard/device-health", headers=h).json()["data"]
++    assert dh["lowBattery"] == 1 and dh["online"] == 1
++    tr = cl.get(f"{B}/dashboard/trends?from={iso(_utc() - dt.timedelta(days=2))}&to={iso(_utc() + dt.timedelta(days=1))}",
++                headers=h).json()["data"]
++    assert len(tr) >= 3 and sum(d["alarms"] for d in tr) == 4 and sum(float(d["distanceKm"]) for d in tr) == 200
++    o = cl.get(f"{B}/dashboard/overview", headers=h).json()["data"]
++    assert o["vehicles"]["total"] == 2 and o["operations"]["activeDrivers"] == 2 and o["operations"]["licencesExpiring30Days"] == 1
++    fh = cl.get(f"{B}/dashboard/fleet-health", headers=h).json()["data"]
++    assert fh["deviceCount"] == 2 and fh["counts"]["LOW_BATTERY"] == 1 and fh["counts"]["NEVER_ONLINE"] == 1
++    assert fh["healthyCount"] == 0
++    sm = cl.get(f"{B}/devices/1/summary", headers=h).json()["data"]
++    assert sm["status"] == "DRIVING" and sm["vehicle"]["terminalNo"] == "863000000001" and sm["state"]["batteryPct"] == 15
++    assert sm["currentDriver"]["driverName"] == "Ravi" and sm["openAlerts"] == 2 and len(sm["recentAlerts"]) == 4
++    assert sm["currentDispatch"] is None or sm["currentDispatch"]["title"] == "Morning Run"
++    assert cl.get(f"{B}/devices/99/summary", headers=h).status_code == 404
++
++
++def test_mobile(with_devices):
++    cl, h = prepare(with_devices)
++    M = f"{B}/mobile"
++    s = cl.get(f"{M}/alerts/severity-summary?preview=2", headers=h).json()["data"]
++    assert s["totalAlerts"] == 4 and s["totalAiEvents"] == 2 and s["totalAlarms"] == 2 and s["totalOpen"] == 2   # mobile lists every alarm, incl. passenger mismatch
++    high = s["severities"][0]
++    assert high["severity"] == "HIGH" and high["alerts"] == 2 and len(high["latest"]) == 2 and high["latest"][0]["category"] == "AI_EVENT"
++    assert cl.get(f"{M}/alerts?severity=HIGH", headers=h).json()["total"] == 2
++    assert cl.get(f"{M}/alerts?severity=bogus", headers=h).status_code == 400
++    assert cl.get(f"{M}/ai-events", headers=h).json()["total"] == 2
++    assert cl.get(f"{M}/alarms", headers=h).json()["total"] == 2
++    assert cl.get(f"{M}/alerts?openOnly=true&category=ALL", headers=h).json()["total"] == 2
++    ts = cl.get(f"{M}/trips/summary", headers=h).json()["data"]
++    assert [x["stage"] for x in ts["stages"]] == ["CURRENT", "UPCOMING", "COMPLETED"] and ts["stages"][1]["count"] == 1
++    assert cl.get(f"{M}/trips?stage=upcoming", headers=h).json()["data"][0]["title"] == "Morning Run"
++    assert cl.get(f"{M}/trips?stage=x", headers=h).status_code == 400
++    home = cl.get(f"{M}/home", headers=h).json()["data"]
++    assert home["alerts"]["totalAlerts"] == 4 and home["trips"]["stages"][1]["count"] == 1
++
++
++def test_search_and_assistant(with_devices):
++    cl, h = prepare(with_devices)
++    r = cl.get(f"{B}/search?q=bus", headers=h).json()
++    assert r["data"]["vehicles"][0]["title"] == "bus-1" and r["total"] >= 1
++    assert cl.get(f"{B}/search?q=ravi", headers=h).json()["data"]["drivers"][0]["title"] == "Ravi"
++    assert cl.get(f"{B}/search?q=drowsy", headers=h).json()["data"]["alerts"][0]["title"] == "Drowsy"
++    assert cl.get(f"{B}/search?q=depot", headers=h).json()["data"]["geofences"][0]["title"] == "Depot Alpha"
++    assert cl.get(f"{B}/search?q=admin@acme", headers=h).json()["data"]["users"]
++    assert cl.get(f"{B}/search?q=b", headers=h).status_code == 400
++    assert cl.get(f"{B}/search?q=50%25", headers=h).json()["data"]["vehicles"] == []      # % is literal, not a wildcard
++    assert len(cl.get(f"{B}/assistant/prompts", headers=h).json()["data"]) == 8
++    def ask(q):
++        return cl.post(f"{B}/assistant/ask", json={"question": q}, headers=h).json()["data"]
++    a = ask("How many vehicles are online right now?")
++    assert a["intent"] == "FLEET_STATUS" and a["answer"].startswith("1 of 2 vehicles are online") and a["simulated"] is True
++    assert ask("whose licence expires soon")["intent"] == "LICENCE_EXPIRY" and "Ravi" in ask("licence")["answer"]
++    assert ask("Which drivers are riskiest?")["answer"].startswith("Lowest safety scores")
++    assert ask("any open alerts today")["intent"] == "OPEN_ALERTS"
++    assert ask("who is on leave")["intent"] == "DRIVER_AVAILABILITY" and "2 active drivers" in ask("who is on leave")["answer"]
++    assert ask("battery levels")["intent"] == "DEVICE_HEALTH"
++    assert ask("give me a summary")["intent"] == "OVERVIEW"
++    assert ask("tell me a joke")["intent"] == "HELP" and len(ask("zzz")["suggestions"]) == 3
++    assert cl.post(f"{B}/assistant/ask", json={"question": ""}, headers=h).status_code == 400
+-- 
+2.43.0
+
